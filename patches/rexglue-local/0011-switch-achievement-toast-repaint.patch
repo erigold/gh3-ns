@@ -1,0 +1,121 @@
+diff --git a/include/rex/ui/imgui_dialog.h b/include/rex/ui/imgui_dialog.h
+index a7ab6b30..362fb9d0 100644
+--- a/include/rex/ui/imgui_dialog.h
++++ b/include/rex/ui/imgui_dialog.h
+@@ -39,6 +39,12 @@ class ImGuiDialog {
+ 
+   void Draw();
+ 
++  // Whether the drawer should continuously request UI repaints while this
++  // dialog is attached. Non-interactive overlays (e.g. achievement toasts on
++  // Switch) can ride on guest frame presents instead of spinning at display
++  // refresh rate.
++  virtual bool WantsContinuousRepaint() const { return true; }
++
+  protected:
+   ImGuiDialog(ImGuiDrawer* imgui_drawer);
+ 
+diff --git a/include/rex/ui/overlay/achievement_toast.h b/include/rex/ui/overlay/achievement_toast.h
+index 76426017..3da88c48 100644
+--- a/include/rex/ui/overlay/achievement_toast.h
++++ b/include/rex/ui/overlay/achievement_toast.h
+@@ -34,6 +34,7 @@ class AchievementToastDialog : public AchievementNotificationDialog {
+ 
+   // Thread-safe: safe to call from any thread, including guest threads.
+   void Push(const rex::system::AchievementEvent& event) override;
++  bool WantsContinuousRepaint() const override;
+ 
+  protected:
+   void OnDraw(ImGuiIO& io) override;
+diff --git a/src/ui/imgui_drawer.cpp b/src/ui/imgui_drawer.cpp
+index 25be1cd1..c73d11e7 100644
+--- a/src/ui/imgui_drawer.cpp
++++ b/src/ui/imgui_drawer.cpp
+@@ -478,9 +478,16 @@ void ImGuiDrawer::Draw(UIDrawContext& ui_draw_context) {
+   DetachIfLastDialogRemoved();
+ 
+   if (!dialogs_.empty()) {
+-    // Repaint (and handle input) continuously if still active. In detached mode
+-    // there is no presenter; the app drives repaint via its own present loop.
+-    if (presenter_) {
++    // Repaint (and handle input) continuously if any active dialog requests it.
++    // In detached mode there is no presenter; the app drives repaint via its own present loop.
++    bool wants_continuous_repaint = false;
++    for (const ImGuiDialog* dialog : dialogs_) {
++      if (dialog->WantsContinuousRepaint()) {
++        wants_continuous_repaint = true;
++        break;
++      }
++    }
++    if (wants_continuous_repaint && presenter_) {
+       presenter_->RequestUIPaintFromUIThread();
+     }
+   }
+diff --git a/src/ui/overlay/achievement_toast.cpp b/src/ui/overlay/achievement_toast.cpp
+index 53b8c0b4..cb25b895 100644
+--- a/src/ui/overlay/achievement_toast.cpp
++++ b/src/ui/overlay/achievement_toast.cpp
+@@ -13,6 +13,7 @@
+ 
+ #include <algorithm>
+ 
++#include <rex/platform.h>
+ #include <rex/ui/immediate_drawer.h>
+ 
+ namespace rex::ui {
+@@ -29,11 +30,20 @@ void AchievementToastDialog::Push(const rex::system::AchievementEvent& event) {
+   queue_.push_back({event, std::chrono::steady_clock::now()});
+ }
+ 
++bool AchievementToastDialog::WantsContinuousRepaint() const {
++#if REX_PLATFORM_SWITCH
++  return false;
++#else
++  return true;
++#endif
++}
++
+ void AchievementToastDialog::OnDraw(ImGuiIO& io) {
+   auto now = std::chrono::steady_clock::now();
+ 
+   PendingToast toast;
+   float age = 0.0f;
++  bool empty = false;
+   {
+     std::lock_guard<std::mutex> lock(mutex_);
+     while (!queue_.empty()) {
+@@ -48,9 +58,18 @@ void AchievementToastDialog::OnDraw(ImGuiIO& io) {
+       }
+     }
+     if (queue_.empty()) {
+-      return;
++      empty = true;
++    } else {
++      toast = queue_.front();
++    }
++  }
++  if (empty) {
++#if REX_PLATFORM_SWITCH
++    if (imgui_drawer()) {
++      imgui_drawer()->RemoveDialog(this);
+     }
+-    toast = queue_.front();
++#endif
++    return;
+   }
+ 
+   float alpha = 1.0f;
+diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
+index e881af6f..54b08eb4 100644
+--- a/src/ui/rex_app.cpp
++++ b/src/ui/rex_app.cpp
+@@ -534,6 +534,9 @@ void ReXApp::LaunchModule() {
+               }
+               if (achievement_notification_) {
+                 achievement_notification_->Push(copy);
++                if (imgui_drawer_) {
++                  imgui_drawer_->AddDialog(achievement_notification_.get());
++                }
+               }
+             });
+           });

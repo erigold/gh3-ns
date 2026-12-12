@@ -1,3 +1,12 @@
 0001-spirv-tools-opt.patch
 0002-present-fence-wait.patch
+0004-xma-split-frame-header.patch
+0005-xinput-guitar-alt.patch
+0006-xinput-guitar-motion.patch
+0007-xinput-guitar-physical-motion.patch
+0008-xinput-guitar-quick-motion.patch
+0009-xinput-guitar-motion-recovery.patch
 0010-xenon-timebase.patch
+0011-switch-achievement-toast-repaint.patch
+0012-switch-nonblocking-file-sink.patch
+0013-switch-recovery-hooks.patch

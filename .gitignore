@@ -9,3 +9,16 @@ tools/rexglue/
 .venv/
 __pycache__/
 sdk/
+
+# Private local instructions, tool settings, and build artifacts
+AGENTS.md
+/.codex/
+/.rea/
+/.mcp.json
+/.env
+/.env.*
+*.nro
+*.elf
+*.obj
+*.log
+.gemini/

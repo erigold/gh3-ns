@@ -1,9 +1,9 @@
 # Otimizações de render 360 para Switch: o que os portes locais nfsmw-nx e project8-sw ainda têm a ensinar ao GH3-nx
 
-Escopo: leitura direta de `/Users/guillermemanhaes/gh3-refs/nfsmw-nx` e
-`/Users/guillermemanhaes/gh3-refs/project8-sw`, confrontada com o renderer atual do GH3
-(`/Users/guillermemanhaes/gh3-nx/src/native`). Caminhos `src/...`, `cmake/...`, `config/...` e
-`run-gh3.command` são relativos a `/Users/guillermemanhaes/gh3-nx`; os demais são absolutos. Números marcados **medidos** vêm dos docs/código; **proposto**
+Escopo: leitura direta de `~/gh3-refs/nfsmw-nx` e
+`~/gh3-refs/project8-sw`, confrontada com o renderer atual do GH3
+(`~/gh3-nx/src/native`). Caminhos `src/...`, `cmake/...`, `config/...` e
+`run-gh3.command` são relativos ao checkout de gh3-nx. As referências sob `~/gh3-refs` partem da pasta de referências local. Números marcados **medidos** vêm dos docs/código; **proposto**
 significa que a técnica existe, mas não há número publicado; **descartado** significa que foi medido e perdeu.
 O GH3 já herdou do project8-sw o grosso do renderer (targets Vulkan, resolves por copy, depth resolve por
 compute, caches de setup/sampler/textura, dedupe de vértices por conteúdo, pipelines assíncronos, alias
@@ -24,65 +24,65 @@ os pools, loga no ring e compila pipeline sob demanda.
 ### Cited Findings
 
 - Custo inicial de referência: o primeiro renderer nativo do nfsmw gravava a **1,5–1,8 µs/draw no PC**; o
-  mesmo draw custava **~16 µs no Switch** (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/performance-history.md:38-40`;
-  `/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/measuring.md:24-26`).
+  mesmo draw custava **~16 µs no Switch** (`~/gh3-refs/nfsmw-nx/docs/performance-history.md:38-40`;
+  `~/gh3-refs/nfsmw-nx/docs/measuring.md:24-26`).
 - Dentro do NVK, o draw custava **~3,4 µs**: `vkCmdDrawIndexed` 1,4–1,6 µs, `vkCmdBindPipeline` 3–3,7 µs e
-  o set 4 (UBO dinâmico) 1,3 µs (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:236-240`).
+  o set 4 (UBO dinâmico) 1,3 µs (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:236-240`).
 - **Cache exato de `IM_LOAD_IMMEDIATE`** (o VS que o D3D copia no ring com os fetch já patchados): 4.000–8.000
   pacotes/s em trechos de corrida, 1,5–2,8 µs cada; só **82 microcódigos distintos** na sessão inteira. O
   cache reusa cópia byte-swapped, identificação, fingerprint e geração; guarda de auto-verificação
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_sistema.cpp:189-202,2846-2872,2884-2957`).
+  (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_sistema.cpp:189-202,2846-2872,2884-2957`).
 - **Cache direta de pipelines** (256 slots contíguos, 22 KB) na frente do `unordered_map`: o lookup custava
   0,52–0,76 µs/draw e o miss ~1,3 µs (XXH3 + bucket prime + jumps no heap)
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:978-996`).
+  (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:978-996`).
 - **Pipelines pré-compilados em background**: sem cache, criar pipeline no NVK custava **~59 ms** (82 ms para
   os da primeira corrida); com lista + `VkPipelineCache` salvo, **113 de 113 pipelines prontos em 0,3 s** e
-  nenhum criado lentamente na corrida (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/native-renderer.md:121-128`;
-  `/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:488-500`).
+  nenhum criado lentamente na corrida (`~/gh3-refs/nfsmw-nx/docs/native-renderer.md:121-128`;
+  `~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:488-500`).
 - **Cache de sampler entre frames**: o caminho frio da etapa `texturas` custava 13,5 µs e rodava 266
   vezes/frame = 3,6 ms; com validade entre frames os frios caem para ~45–70/frame = 2,6–3,0 ms. O bug de
   validade `UINT64_MAX` com 3 work slots borrava o leaderboard (smear), porque o CPU rodava 2 frames à
-  frente (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:340-365`).
+  frente (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:340-365`).
 - **Fingerprint de textura** só quando o conteúdo muda, com rechecagem cada vez mais espaçada (até 1 a cada
   32 frames): no PC levou o trabalho de textura de **66 µs para 4,2 µs/draw** no menu
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/native-renderer.md:101-106`). Rechecagem por amostra (primeiro/último bloco de
-  4 KB + 1 a cada 8) e orçamento de KB/frame: `/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:157-173,1374-1404`.
+  (`~/gh3-refs/nfsmw-nx/docs/native-renderer.md:101-106`). Rechecagem por amostra (primeiro/último bloco de
+  4 KB + 1 a cada 8) e orçamento de KB/frame: `~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:157-173,1374-1404`.
 - **Dedupe de vértices no mesmo frame**: 7,60 MB/frame copiados (204 MB/s) = **3,09 ms/frame só de escrita**
   em memória uncached; 99,0–99,6 % dos bytes eram repetição byte a byte, 41–49 % dentro do mesmo frame. Tabela
   de 16.384 entradas × 40 bytes (640 KB), limpa por geração em `WAIT_REG_MEM`
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_vertices_dedupe.h:3-67,82-95`).
+  (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_vertices_dedupe.h:3-67,82-95`).
 - **Sem `vkCmdBindVertexBuffers` em draw de um único binding**: 0,32–0,46 µs/chamada em 66–98 % dos draws;
   o buffer fica bound em 0 e o draw se desloca com `vertexOffset`/`firstVertex`
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:786-813`).
+  (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:786-813`).
 - **Constantes compartilhadas em buffer com cache de CPU**: escrever sem cache custava **2,0 µs/draw**, com
-  cache **0,4 µs/draw** (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:973-977`).
+  cache **0,4 µs/draw** (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:973-977`).
 - **Reset seletivo de query pools**: 64 queries de estatística + 2.048 por draw = **2.144 resets/frame**;
   no NVK cada um vira `SET_REPORT_SEMAPHORE`, 42,9 KB de stream, estimados 0,3–1,1 ms reais (limite superior
   medido 2,81 ms). Resetando só o que o frame usa, restam **32 resets (−98,5 %)**
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:4814-4834`).
+  (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:4814-4834`).
 - **Log fora do ring**: o dump periódico custava **29–32 ms no ring** (14–40 ms de escrita, flush de SD a cada
   2–4 linhas); explicava 33 de 170 stutters (19,4 %) e 1.267 ms de 5.707 ms perdidos. Formatar no ring e
-  escrever noutra thread removeu o custo (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_sistema.cpp:125-168`;
-  `/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.h:336-350`).
+  escrever noutra thread removeu o custo (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_sistema.cpp:125-168`;
+  `~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.h:336-350`).
 - **Contadores não atômicos**: ~83.000 pacotes/frame com `fetch_add` atômico no Cortex-A57 custavam
-  **1,1 ms/frame** (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/native-renderer.md:116-119`).
+  **1,1 ms/frame** (`~/gh3-refs/nfsmw-nx/docs/native-renderer.md:116-119`).
 - **Busy-wait do guest**: dois loops do D3D mantinham duas threads perto de 100 % “sem fazer nada”; com sleep
-  foram a **25 % e 17 %** no PC (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/platform-notes.md:142-148`).
+  foram a **25 % e 17 %** no PC (`~/gh3-refs/nfsmw-nx/docs/platform-notes.md:142-148`).
 - **Prioridades do ring**: ring 0x2D, apresentação 0x2C, guest 0x3B (o único time-sliced); um present thread
   na mesma prioridade do ring gastava 998 ms de tempo real para entregar 300 ms de CPU
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/platform-notes.md:111-131`).
+  (`~/gh3-refs/nfsmw-nx/docs/platform-notes.md:111-131`).
 - **Texturas novas**: `vkBindImageMemory` custa ~0,6 ms de wall time por textura no Horizon; entrar numa zona
   traz 33–45 de uma vez = **19–27 ms de ring parado**. O bind foi para uma thread 0x2D
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:416-438`). Já o thread de hash/untile foi **descartado**: o guard disparou no
+  (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:416-438`). Já o thread de hash/untile foi **descartado**: o guard disparou no
   startup e a criação na verdade custava só 56 µs/textura no ring
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:440-460`).
+  (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:440-460`).
 - **O que NÃO pagou**: forçar o push buffer do NVK a usar memória com cache. A mudança foi aplicada
   (`armDCacheClean` 2,51 → 14,89 MB/s), mas `grabar` ficou 3,871 → 3,820 µs/draw (0,78 σ) e o custo de
   apresentação subiu 1,328 → 1,457 ms/Swap. A teoria de “45 ns por store uncached” estava errada no A57
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_entorno_mesa.cpp:52-99`).
+  (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_entorno_mesa.cpp:52-99`).
 - **Extensões de dynamic state (EDS 1/2/3)**: 13 % menos binds, mas cada bind foi de **2,95 para 4,36 µs**;
-  perda líquida de ~1 ms de ring/frame (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:1035-1063`;
-  `/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/mesa.md:127-147`).
+  perda líquida de ~1 ms de ring/frame (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:1035-1063`;
+  `~/gh3-refs/nfsmw-nx/docs/mesa.md:127-147`).
 
 **O que o GH3 já tem** (para não recomendar de novo): caches de setup por hash de estado
 (`src/native/native_renderer.cpp:688-733`), cache de descriptor set por conteúdo
@@ -115,7 +115,7 @@ pipelines assíncronos (`src/native/native_renderer.cpp:105-107`) e record threa
 
 - Não há medição publicada de quanto cada item acima vale **no GH3**; os números são do nfsmw/project8.
 - O project8-sw não publica breakdown de custo por draw no Switch; seus docs só afirmam 30 fps em Free Skate e
-  que o gargalo restante é o trabalho de CPU do jogo + lookup de texturas (`/Users/guillermemanhaes/gh3-refs/project8-sw/docs/known-issues.md:17-26`).
+  que o gargalo restante é o trabalho de CPU do jogo + lookup de texturas (`~/gh3-refs/project8-sw/docs/known-issues.md:17-26`).
 - Não foi possível confirmar se o GH3 usa query pools de timestamp por frame e se os reseta todos.
 
 ## 2. Quais técnicas de GPU são descritas — e o que não pagou?
@@ -131,57 +131,57 @@ duas submissions.
 ### Cited Findings
 
 - Orçamento inicial medido no Switch a stock: **60,2 ms** de GPU por frame — cena 27,2, shadow maps 13,6,
-  cópias 7,4, cubemap/blur 7,0, pós-processamento 3,9 (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/performance-history.md:42-53`).
+  cópias 7,4, cubemap/blur 7,0, pós-processamento 3,9 (`~/gh3-refs/nfsmw-nx/docs/performance-history.md:42-53`).
 - **Um passe em vez do tiling do Xbox 360**; **resolve sem cópia** economizou **2,36 ms** dos 7,41 ms de
   cópias; **ZCULL** ~2 ms; shaders simplificados; ao fim, 33,35 ms e 26,0 FPS
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/performance-history.md:60-81`).
+  (`~/gh3-refs/nfsmw-nx/docs/performance-history.md:60-81`).
 - Cada resolve “de verdade” custava **3–4 ms de GPU** no renderer emulado
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/native-renderer.md:26-29`).
+  (`~/gh3-refs/nfsmw-nx/docs/native-renderer.md:26-29`).
 - **Resolve sem cópia (depth)**: trocar as imagens em vez de copiar; −2,36 ms medidos. Para cor **não
   funcionou**: 16.807 swaps contra 17.350 restores (quase 1:1) e, com clear + target de 720 linhas, a cena
-  virou um borrão amarelo (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:70-128`).
+  virou um borrão amarelo (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:70-128`).
 - **Segundo resolve do shadow map sem clear**: 2,56 Mpixels, **2,4 ms reais**, 44 % de todas as cópias do
-  frame; resolvido com swap + restauração (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:75-90`).
+  frame; resolvido com swap + restauração (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:75-90`).
 - **Sombra por mínimo**: em vez de restaurar 1600×1600, limpa o target (0,19 ms) e o shader do mundo amostra
-  `min(mundo, carros)`; economiza a cópia de **~1,54 ms** (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:318-353`).
+  `min(mundo, carros)`; economiza a cópia de **~1,54 ms** (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:318-353`).
 - **ZCULL**: −2,12 ms na cena; exige remover `TRANSFER_DST` das imagens de depth. No shadow pass o teto é
   **0,1–0,25 ms** porque o passe é geometria (custo 0,556 ms/10k triângulos), então o balanço é perda 10:1
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/mesa.md:49-74`; `/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_recorte_sombras.cpp:120-132`).
+  (`~/gh3-refs/nfsmw-nx/docs/mesa.md:49-74`; `~/gh3-refs/nfsmw-nx/app/src/nfsmw_recorte_sombras.cpp:120-132`).
 - **Shadow pass**: 11,3 ms reais, ~660 draws, **91 % do custo é por draw** (não por pixel); 0,556 ms reais por
   10k triângulos, r²=0,982; o mapa desenha 90k triângulos contra 67k da cena visível
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_recorte_sombras.cpp:45-46,100-123,152-200`).
+  (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_recorte_sombras.cpp:45-46,100-123,152-200`).
 - **Encolher o shadow map não pagou**: −44 % de área = −9 % de tempo; a área vale 0,037 ms
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_recorte_sombras.cpp:106,174-175`).
+  (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_recorte_sombras.cpp:106,174-175`).
 - **Vegetação no shadow map**: 55 % dos draws do passe, só 12 % dos triângulos; remover = **−1,2 ms GPU** e
-  **−3,1 ms CPU** (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:115-132,175-179`).
+  **−3,1 ms CPU** (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:115-132,175-179`).
 - **Composição final**: um quad full-screen com 12 samples custa **2,8–3,2 ms**, 72–80 % do pós-processamento;
   7 dos 12 samples são o blur radial, que removido vale **1,5–2,0 ms** e deixa a imagem mais nítida
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:110-113,181-193`).
+  (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:110-113,181-193`).
 - **Resolução interna**: 1280×720 → 1024×576 economiza **2,14 ms reais**; abaixo disso sobra pouco e o scaling
   aparece. Importante: 640×360 **não** muda a resolução em que o jogo desenha, só o tamanho do resolve
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_ajustes_graficos.cpp:16-27`).
+  (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_ajustes_graficos.cpp:16-27`).
 - **Early-Z declarado (`EarlyFragmentTests`)**: só para draws que testam Z mas **não escrevem** Z/stencil e
   não estão dentro de query de oclusão do jogo; a imagem é idêntica porque não há escrita para adiantar
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:823-857`).
+  (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:823-857`).
 - **Céu adiado**: o céu era 1 draw/480 índices mas invocava 0,83 M fragmentos = 90 % da tela, **~4,8 ms de
   uma cena de 19,2 ms (25 %)**. Adiar até depois dos opacos é exato se for um único dome opaco que testa Z e
   não escreve; a primeira versão quebrou a imagem porque **7 draws compartilhavam o fingerprint do shader**
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:858-916`).
+  (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:858-916`).
 - **Draws que não pintam nada**: blend `0×src + 1×dst` em todos os canais, ou alpha test `NEVER`, e sem
-  escrita de Z/stencil → pular é exato (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:918-934`).
+  escrita de Z/stencil → pular é exato (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:918-934`).
 - **Dividir o frame em duas submissions**: a ideia era a GPU começar nas sombras enquanto o CPU grava a cena;
   medido, o gap entre submissions **subiu 3,61 ms** (duas latências de start + segunda peça depende do CPU).
-  Ficou desligado (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:707-727`; `/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/platform-notes.md:178-183`).
+  Ficou desligado (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:707-727`; `~/gh3-refs/nfsmw-nx/docs/platform-notes.md:178-183`).
 - **Quarto work slot quebrou a imagem**: work slots e output slots são coisas diferentes; `kRanurasSalida`
   ficou fixo em 3, então o CPU 3 frames à frente reusava um output ainda na tela — “flickering and odd
-  colors” (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:520-555`).
+  colors” (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:520-555`).
 - **MSAA**: no nfsmw, MSAA “hangs NVK” e todo target é desenhado com 1 sample
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:9`). O GH3 adotou “MSAA-as-samples” (4x em pitch P = 1x em pitch 2P), que é
+  (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:9`). O GH3 adotou “MSAA-as-samples” (4x em pitch P = 1x em pitch 2P), que é
   o que o jogo usa para limpar o alvo 1x (`src/native/native_edram_samples.h:1-13`;
   `src/native/native_renderer.cpp:77-87`).
 - **Depth 24**: o project8 propõe guardar depth em 32 bits/pixel (D24S8 para depth unorm, D32F sem stencil
-  para float), em vez de D32F+S8 que a NVIDIA mantém em 64 bits (`/Users/guillermemanhaes/gh3-refs/project8-sw/docs/native-renderer.md:77`;
-  `/Users/guillermemanhaes/gh3-refs/project8-sw/src/game/src/native/native_renderer.cpp:65-68,153-160`). **Proposto**: não há número
+  para float), em vez de D32F+S8 que a NVIDIA mantém em 64 bits (`~/gh3-refs/project8-sw/docs/native-renderer.md:77`;
+  `~/gh3-refs/project8-sw/src/game/src/native/native_renderer.cpp:65-68,153-160`). **Proposto**: não há número
   publicado de ganho. O GH3 já tem a opção, default off (`src/native/native_renderer.cpp:68-71`).
 
 ### Inferences
@@ -221,40 +221,40 @@ lê o resultado. As reduções por LOD/distância só pagam na sombra, não na c
 
 - **Occlusion queries do jogo (sol)**: o jogo mede quanto do sol está visível e desliga o flare; com contagem
   falsa de 1000 samples o céu estourava para branco e criava halos azul/roxo nas árvores. É preciso medir na
-  GPU, não fingir (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_sistema.cpp:381-389`; `/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:842-844`).
+  GPU, não fingir (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_sistema.cpp:381-389`; `~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:842-844`).
 - **Visibilidade do reflexo por query própria**: cada draw que amostra o reflexo é envolvido numa occlusion
   query; 1–2 frames depois o ring lê se sobrou amostra. Se nenhum draw do water deixou amostra em 20 frames,
   o reflexo é renovado 1 a cada N. O que não dá para medir conta como visível. Guard: a composição final
   full-screen serve de testemunha e precisa dar amostras; se der 0, a decisão volta para “por leitura”
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_recortes_carrera.cpp:173-196,240-260`).
+  (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_recortes_carrera.cpp:173-196,240-260`).
 - **Reflexo sob demanda**: 42 % dos draws do reflexo eram cópias que ninguém lia; ~2 ms de CPU/frame em
   trechos. Sem leitura recente, renova 1 a cada 4 frames; o water que reaparece vê reflexo de até ~3 frames
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_recortes_carrera.cpp:136-170`).
+  (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_recortes_carrera.cpp:136-170`).
 - **Cubemap do carro**: limitar a 1 face/frame + fixar a face do retrovisor; a face do retrovisor desenhava
   **415 objetos = 19,6 % dos draws do frame**, porque o jogo removia dela dois bits de culling
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_recortes_carrera.cpp:264-331`). Devolver os bits `0x40 | 0x08000000` à vista 20 foi verificado
-  no console (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_recortes_carrera.cpp:273-296,886-911`).
+  (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_recortes_carrera.cpp:264-331`). Devolver os bits `0x40 | 0x08000000` à vista 20 foi verificado
+  no console (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_recortes_carrera.cpp:273-296,886-911`).
 - **PixelMinSize nas faces que rotam** (não nas fixas): objetos abaixo do threshold não entram na view; a
   primeira rodada **nunca** é cortada, senão o cubemap fica preto e o carro reflete preto
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_recortes_carrera.cpp:305-331,990-1007`).
+  (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_recortes_carrera.cpp:305-331,990-1007`).
 - **Corte por distância na sombra**: `nfsmw_sombras_corte=150` encurta a distância de sombra para 2/3; custa
   0,556 ms/10k triângulos e 99 % do passe é geometria. O corte composto (multiplicar o valor já escrito) foi
   um bug que saturava em 4096 e esvaziava o mapa; a correção guarda o valor original do jogo
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_recorte_sombras.cpp:152-200,210-276`).
+  (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_recorte_sombras.cpp:152-200,210-276`).
 - **LOD na cena visível não paga GPU**: subir `PixelMinSize` de 4 para 6 remove no máximo 11k de 6,5 M
   fragmentos = 0,17 %, 0,04 ms; ganha ~3 ms de CPU, mas só em trechos CPU-bound, e causa popping
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_recorte_sombras.cpp:442-480`).
+  (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_recorte_sombras.cpp:442-480`).
 - **LOD na sombra**: o mapa não reduz detalhe com distância; o lever é usar a mesma malha reduzida da cena, o
   que **não é decidido no renderer** (ele só vê registradores; sem object id/mesh level). Filtrar por
   contagem de triângulos do draw remove justamente os objetos simples, o oposto do desejado
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_recorte_sombras.cpp:152-176`).
+  (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_recorte_sombras.cpp:152-176`).
 - **Atualizar sombra 1 a cada N frames** foi tentado e **descartado**: com o guard no topo 99 % do tempo, o
   skip virou estado normal e as sombras piscaram; a escada final usa “1 mapa” (congela o segundo) e “sem
-  sombra”, nunca saltar frames (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_recorte_sombras.cpp:58-98`).
+  sombra”, nunca saltar frames (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_recorte_sombras.cpp:58-98`).
 - **Draws que não mudam pixel**: blend que copia o destino ou alpha `NEVER`, sem Z/stencil, podem ser pulados
-  por definição (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:918-934`).
+  por definição (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:918-934`).
 - **Céu adiado** também é redução de fragmentos, mas depende de um único dome e de ordem segura
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:858-916`).
+  (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:858-916`).
 
 ### Inferences
 
@@ -292,41 +292,41 @@ distribuição — foi rejeitada.
 - **Metade dos frames era jogada fora**: um diálogo de conquistas invisível se registrou como UI drawer; com
   um drawer, o presenter pintava da UI thread e fundia frames, então **cada segundo frame renderizado nunca
   chegava à tela**. Corrigido, todo frame renderizado é apresentado
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/performance-history.md:85-91`).
+  (`~/gh3-refs/nfsmw-nx/docs/performance-history.md:85-91`).
 - **Thread de apresentação própria**: +1,5 FPS na média, mas **3× mais variação** no frame time e **2,4× mais
   frames >50 ms**; ficou desligada porque frame time estável importa mais
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/performance-history.md:92-94`; `/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/measuring.md:143-146`).
+  (`~/gh3-refs/nfsmw-nx/docs/performance-history.md:92-94`; `~/gh3-refs/nfsmw-nx/docs/measuring.md:143-146`).
 - **FIFO quantiza em 16,67 ms**: um frame de 34 ms é mostrado 50 ms. Mesmo com média de 33,3 ms, 50,9 % dos
   frames trocam de cadência; para zerar a variação são necessários **mediana ~28 ms (90 % dos frames ≤31 ms)
   + swap interval 2**. Qualquer um sozinho deixa ~9 ms de desvio
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/measuring.md:136-164`).
+  (`~/gh3-refs/nfsmw-nx/docs/measuring.md:136-164`).
 - **`IMMEDIATE` fecha o gap**: no Horizon, `nwindowSetSwapInterval(nw, 0)` não bloqueia o produtor e elimina
   os **6,3–7,8 ms** em que a GPU ficava idle enquanto o ring estava dentro da apresentação. O default do cvar
   é 0 justamente para não sobrescrever o modo da swapchain
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_ajustes_graficos.cpp:101-135`).
+  (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_ajustes_graficos.cpp:101-135`).
 - **Custo de apresentar no ring**: **6,4–7,5 ms/frame** dentro da apresentação; a espera pelo output anterior
   custava **17 ms/Swap** (quase um vsync). Com 3 slots de saída, só espera se aquele slot ainda estiver
-  pending (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_ajustes_graficos.cpp:89-93`; `/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:591-593,5559-5571`).
+  pending (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_ajustes_graficos.cpp:89-93`; `~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:591-593,5559-5571`).
 - **Uma submission por frame**: o nfsmw mediu **um único `vkQueueSubmit` no fim, em `Presentar`**; dividir em
-  duas peças aumentou o gap em 3,61 ms (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:707-727`;
-  `/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/platform-notes.md:178-183`).
+  duas peças aumentou o gap em 3,61 ms (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:707-727`;
+  `~/gh3-refs/nfsmw-nx/docs/platform-notes.md:178-183`).
 - **Pacing hold (project8)**: o jogo começa o próximo frame assim que o interrupt de swap chega; com o
   renderer nativo o interrupt voltava imediatamente e os frames saíam 16,7/33/50 ms em sequência. Segurar o
   interrupt até N vblanks dá cadência estável (2 = 30 fps). O hold **antes** do present, depois de submeter os
   draws, evita o padrão “frame cedo na tela, próximo 50 ms depois”
-  (`/Users/guillermemanhaes/gh3-refs/project8-sw/docs/native-renderer.md:55-65`;
-  `/Users/guillermemanhaes/gh3-refs/project8-sw/src/game/src/native/thps_native_system.cpp:1167-1195`).
+  (`~/gh3-refs/project8-sw/docs/native-renderer.md:55-65`;
+  `~/gh3-refs/project8-sw/src/game/src/native/thps_native_system.cpp:1167-1195`).
 - **Late frame não espera o próximo vblank (project8)**: sem isso, todo frame atrasado era arredondado para
   múltiplo de 16,7 ms — **um frame de 36 ms virava 50 ms**. O hook libera só o frame atrasado; frames no prazo
-  continuam esperando (`/Users/guillermemanhaes/gh3-refs/project8-sw/src/game/src/guest_swap_wait.h:124-153`;
-  `/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/native-renderer.md:80-81`).
+  continuam esperando (`~/gh3-refs/project8-sw/src/game/src/guest_swap_wait.h:124-153`;
+  `~/gh3-refs/nfsmw-nx/docs/native-renderer.md:80-81`).
 - **Espera de vblank do guest**: 29 % das amostras da render thread, um terço de um core, só girando; o hook
   dorme em passos curtos e devolve o mesmo contador
-  (`/Users/guillermemanhaes/gh3-refs/project8-sw/src/game/src/guest_swap_wait.h:112-123`).
+  (`~/gh3-refs/project8-sw/src/game/src/guest_swap_wait.h:112-123`).
 - **Job wait do main thread**: 16 % das amostras num loop de job slot e 12 % no task scheduler; backoff
-  spin→yield→sleep de 50 µs (`/Users/guillermemanhaes/gh3-refs/project8-sw/src/game/src/guest_job_wait.h:4-29,44-57`).
+  spin→yield→sleep de 50 µs (`~/gh3-refs/project8-sw/src/game/src/guest_job_wait.h:4-29,44-57`).
 - **`sched_yield` não resolve**: no Steam Deck, yield deu 12,44 → 12,18 µs/draw, dentro do ruído; dormir
-  ~100 µs cedeu o core de verdade (`/Users/guillermemanhaes/gh3-refs/project8-sw/src/game/src/guest_spin_yield.h:92-109`).
+  ~100 µs cedeu o core de verdade (`~/gh3-refs/project8-sw/src/game/src/guest_spin_yield.h:92-109`).
 - O GH3 já tem `gh3_pace_before_present`, `gh3_min_frame_vblanks`, espera de vblank com sleep/yield e
   “late no wait” (`src/native/gh3_native_system.cpp:58-70,1167-1195`).
 
@@ -341,7 +341,7 @@ distribuição — foi rejeitada.
 - **P1 — não adotar thread de apresentação**: o único ganho medido foi +1,5 FPS médio com 3× mais variação;
   o GH3 é sensível a stutter de ritmo (jogo de ritmo), então a distribuição importa mais que a média.
 - **P2 — medir a distribuição, não a média**: usar os buckets de 15/18/25/30/36/50/60/75/100/150 ms do nfsmw
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:1912-1927`) e reportar % >50 ms.
+  (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:1912-1927`) e reportar % >50 ms.
 
 ### Gaps
 
@@ -366,79 +366,79 @@ mecanismos que o produzem estão documentados e são listados abaixo como infer�
 - Vídeos e elementos 2D são desenhados em pixels (`PA_CL_VTE_CNTL = 0x400`); o tradutor aplica
   `oPos.xy = oPos.xy * g_NdcScale + g_NdcOffset * oPos.w`, com escala/offset por draw. Sem isso, um quad
   full-screen de vídeo/HUD amostra a área errada
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/shaders.md:45-51`).
+  (`~/gh3-refs/nfsmw-nx/docs/shaders.md:45-51`).
 - Normais/tangentes/binormais lidas como inteiros davam espelho de cor chapada e carro sem vinil; passaram a
-  ser `float4` com formato SNORM/UNORM/float (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/shaders.md:52-55`).
+  ser `float4` com formato SNORM/UNORM/float (`~/gh3-refs/nfsmw-nx/docs/shaders.md:52-55`).
 - `PRED_SET_INV` sem o caso `src == 1` pulava blocos do shader de grama e deixava **uma faixa magenta na
   estrada**; a lição é comparar cada operação com Xenia (`ucode.h`) antes de depurar o renderer
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/shaders.md:56-60`).
+  (`~/gh3-refs/nfsmw-nx/docs/shaders.md:56-60`).
 - Alpha test com as 8 funções; draws depth-only com pixel shader 0 não podem ser pulados
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/shaders.md:61-63`).
+  (`~/gh3-refs/nfsmw-nx/docs/shaders.md:61-63`).
 - **R/B swap**: quando o resolve usa `copy_dest_swap`, o guest vê R e B trocados; o renderer aplica
-  `kSwizzleBGRA` na view. Sem isso, “Mia saiu azul” (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:8453-8460`). O project8
+  `kSwizzleBGRA` na view. Sem isso, “Mia saiu azul” (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:8453-8460`). O project8
   faz o mesmo no Swap, aplicando o swizzle do fetch constant 0
-  (`/Users/guillermemanhaes/gh3-refs/project8-sw/src/game/src/native/native_renderer.cpp:4147-4155`).
+  (`~/gh3-refs/project8-sw/src/game/src/native/native_renderer.cpp:4147-4155`).
 - **Textura resolvida precisa reportar tamanho**: com `1/size` vindo das constantes, o caminho de textura
   resolvida retornava sem escrever o tamanho; 0 fazia todos os taps do PCF caírem no mesmo texel, e a borda
   cintilava com a câmera. O mesmo vale para o cubemap resolvido
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:8415-8440,8610-8620`).
+  (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:8415-8440,8610-8620`).
 - **Gamma ramp**: a saída do nfsmw aplica a rampa de 256 entradas do jogo, como o display do Xbox 360
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:12-15,616-617`).
+  (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:12-15,616-617`).
 
 **Clears, resolves e conteúdo de target**
 
 - **Resolve por swap com conteúdo inválido**: se o target é resolvido por troca e o jogo resolve de novo sem
   desenhar no meio, o segundo resolve lê a imagem antiga. No menu, isso fazia o cenário amostrar o shadow map
   do frame anterior e **uma parede escurecer por um frame a cada ~4 frames**
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:129-158`). Correção: restaurar o conteúdo antes de resolver.
+  (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:129-158`). Correção: restaurar o conteúdo antes de resolver.
 - **Swap de cor sem clear**: 16.807 swaps e 17.350 restores; o jogo redesenha por cima sem limpar, então a
   cópia é paga do mesmo jeito, depois e com duas operações. Com clear e target de 720 linhas, a tela encheu
-  de “yellow smear” (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:91-128`).
+  de “yellow smear” (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:91-128`).
 - **Clear repetido**: 9 clears/frame (4 cor, 5 depth) custavam **0,67 ms reais**; pular clear com o mesmo
   valor quando nada foi desenhado desde o último é exato
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:361-382`).
+  (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:361-382`).
 - **Clear parcial**: cortar a área útil economizou só **0,09 ms** e foi desligado; o tracking no ring custa
-  mais do que o ganho (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:382-414`).
+  mais do que o ganho (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:382-414`).
 - **Depth/front buffer lazy**: depth que ninguém amostra deixa de ser copiada (~0,35 ms); o front buffer é
   desenhado direto do render target (~0,35 ms) com variante exata de output
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:252-316`).
+  (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:252-316`).
 - **Cache de framebuffer com view destruída**: ao destruir uma imagem, framebuffers antigos ficavam no cache;
   se o Vulkan reusasse o handle, um framebuffer criado na view morta era devolvido — artefatos de cor
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:143-155`).
+  (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:143-155`).
 - **Fingerprint de shader × draw**: o céu adiado quebrou porque 7 draws compartilhavam o fingerprint do
-  shader; o fingerprint identifica o shader, não o draw (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:885-911`).
+  shader; o fingerprint identifica o shader, não o draw (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:885-911`).
 
 **Profundidade, EDRAM e MSAA**
 
 - **Depth resolve**: o project8 resolve depth por compute para uma imagem float; se o jogo amostra o resolve
   como formato não-depth, entrega as palavras que o resolve teria deixado na memória,
-  `(depth24 << 8) | stencil` (`/Users/guillermemanhaes/gh3-refs/project8-sw/docs/native-renderer.md:37-39`).
+  `(depth24 << 8) | stencil` (`~/gh3-refs/project8-sw/docs/native-renderer.md:37-39`).
 - **Resolve no tamanho exato amostrado**: copiar para uma textura maior que a amostrada fazia o skatista
   sair dobrado com halo; o resolve passou a copiar exatamente o tamanho amostrado
-  (`/Users/guillermemanhaes/gh3-refs/project8-sw/docs/native-renderer.md:33-36`; `/Users/guillermemanhaes/gh3-refs/project8-sw/docs/known-issues.md:46-47`).
+  (`~/gh3-refs/project8-sw/docs/native-renderer.md:33-36`; `~/gh3-refs/project8-sw/docs/known-issues.md:46-47`).
 - **MSAA e depth resolve**: com multisampling ligado, depth resolve de targets multisample **não é feito**;
-  com `thps_native_msaa=false`, é (`/Users/guillermemanhaes/gh3-refs/project8-sw/docs/native-renderer.md:96-97`).
+  com `thps_native_msaa=false`, é (`~/gh3-refs/project8-sw/docs/native-renderer.md:96-97`).
 - **Alias de EDRAM no GH3**: um clear full-screen 4x em pitch 640 tinha ido para uma imagem própria e o alvo
   1x real nunca era limpo; o depth guardava todos os frames e o palco desenhava só luzes aditivas, “piled up
   to white” (`src/native/native_edram_samples.h:1-13`). O `gh3_native_alias_cap` limita o scissor de 8192
   para metade das linhas do EDRAM (`src/native/native_renderer.cpp:101-104,3184-3200`).
 - **ZCULL e loadOp**: o GH3 só liga ZCULL quando o depth é limpo no primeiro passe (`loadOp=CLEAR`), porque o
   NVK exige isso; o nfsmw obtém ZCULL removendo `TRANSFER_DST` das imagens de depth
-  (`src/native/native_renderer.cpp:98-100,2816-2817`; `/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:574-590`,
-  `/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/mesa.md:49-74`).
+  (`src/native/native_renderer.cpp:98-100,2816-2817`; `~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:574-590`,
+  `~/gh3-refs/nfsmw-nx/docs/mesa.md:49-74`).
 
 **Vídeo, intro e frames**
 
 - WMV3 do Xbox 360 rodava a **98 % de um core** e só ~22 fps de vídeo 720p30; passou a decodificar com FFmpeg,
-  **7–15 ms/frame** (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/audio-and-video.md:128-138`).
+  **7–15 ms/frame** (`~/gh3-refs/nfsmw-nx/docs/audio-and-video.md:128-138`).
 - Vídeos com B frames/loop filter (tradução fan) saíam **verdes** no decoder recompilado e levavam até
   **330 ms/frame**; o FFmpeg decodifica, e se falhar repete o último quadro bom até o próximo I frame
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/audio-and-video.md:148-158`).
+  (`~/gh3-refs/nfsmw-nx/docs/audio-and-video.md:148-158`).
 - Durante vídeos o jogo apresenta **30 fps**, então contadores de frame leem 30, não 60
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/audio-and-video.md:162`).
+  (`~/gh3-refs/nfsmw-nx/docs/audio-and-video.md:162`).
 - Bink (project8): o primeiro frame aparece parcialmente decodificado, com **blocos verdes e magenta**, e
   congela; o renderer recebe os planos (1280×720 luma + 2×640×360 cor) todo frame. A causa provável é o
-  áudio do Bink nunca avançar (`/Users/guillermemanhaes/gh3-refs/project8-sw/docs/known-issues.md:5-15`).
+  áudio do Bink nunca avançar (`~/gh3-refs/project8-sw/docs/known-issues.md:5-15`).
 
 ### Inferences
 
@@ -446,32 +446,32 @@ mecanismos que o produzem estão documentados e são listados abaixo como infer�
 nos portes (não há um bug do GH3 nomeado nos docs):
 
 1. **Frame apresentado antes do resolve/conteúdo válido**: o nfsmw pinta “cor de teste” quando o Swap não tem
-   textura resolvida (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:2119`); o GH3 tem o mesmo fallback de cor de teste quando
+   textura resolvida (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:2119`); o GH3 tem o mesmo fallback de cor de teste quando
    o renderer não está pronto (`src/native/gh3_native_system.cpp:14-17,1220-1322`). Se uma transição cair
    nesse caminho, aparece um frame chapado.
 2. **Resolve por swap lendo conteúdo antigo**: o caso do menu (parede escura por 1 frame) é o padrão exato de
-   “flash” entre telas (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:129-158`). Se o GH3 adotar resolve-sem-cópia, precisa
+   “flash” entre telas (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:129-158`). Se o GH3 adotar resolve-sem-cópia, precisa
    restaurar antes de qualquer resolve/desenho sem clear.
 3. **Descriptor/view antigo com CPU 2 frames à frente**: o smear do leaderboard com 3 work slots
-   (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:340-365`) pode aparecer como 1 frame de imagem velha. A correção é horizonte
+   (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:340-365`) pode aparecer como 1 frame de imagem velha. A correção é horizonte
    de validade por frame para alvos reescritos.
 4. **Framebuffer de view destruída**: handle reusado devolve framebuffer velho e cores trocadas
-   (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:143-155`).
+   (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:143-155`).
 5. **Work slot a mais que output slot**: “flickering and odd colors” por reusar output ainda na tela
-   (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:520-555`).
+   (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:520-555`).
 6. **Vídeo/primeiro frame**: blocos verdes/magenta do Bink e vídeo B-frame sem I frame; manter o último quadro
-   bom e nunca apresentar plano não decodificado (`/Users/guillermemanhaes/gh3-refs/project8-sw/docs/known-issues.md:5-15`;
-   `/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/audio-and-video.md:148-158`).
+   bom e nunca apresentar plano não decodificado (`~/gh3-refs/project8-sw/docs/known-issues.md:5-15`;
+   `~/gh3-refs/nfsmw-nx/docs/audio-and-video.md:148-158`).
 7. **Transformada 2D/vídeo errada**: quad full-screen em pixels sem `g_NdcScale/g_NdcOffset` amostra a região
-   errada e pode dar um frame de cor sólida (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/shaders.md:45-51`).
+   errada e pode dar um frame de cor sólida (`~/gh3-refs/nfsmw-nx/docs/shaders.md:45-51`).
 8. **R/B ou gamma errados**: não é flash, mas um frame de cor trocada na transição de formato/resolve
-   (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:8453-8460`; `/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:12-15`).
+   (`~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_dibujos.cpp:8453-8460`; `~/gh3-refs/nfsmw-nx/app/src/nfsmw_nativo_destinos.cpp:12-15`).
 
 - **P0 — instrumentar “Swap sem textura resolvida”**: contar e logar (uma vez por endereço) no GH3; é o
   sintoma mais direto de frame chapado.
 - **P0 — teste de transição com captura**: alternar menu→música→menu e comparar frames consecutivos; procurar
   1 frame de cor sólida, imagem velha ou parede escura. O nfsmw usou captura em pausa e A/B a cada 2 s
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/measuring.md:45-57`).
+  (`~/gh3-refs/nfsmw-nx/docs/measuring.md:45-57`).
 - **P1 — guard de conteúdo válido antes de resolve**: se adotar resolve-sem-cópia, implementar
   `RestaurarContenido` antes de resolver e antes de desenhar sem clear, com contador de restaurações.
 - **P1 — não deixar o fallback de cor de teste aparecer em runtime**: no GH3 ele existe para “renderer não
@@ -501,42 +501,42 @@ xxHash).
 
 - **Chamadas diretas**: `DEFINE_REX_FUNC` gera alias fraco, e o GCC não inlina através de weak alias nem com
   LTO. O script reescreveu **79.612 de 83.077 chamadas** para `__imp__sub_X`
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/toolchain.md:88-105`).
+  (`~/gh3-refs/nfsmw-nx/docs/toolchain.md:88-105`).
 - **Registradores como locais**: `xer_as_local` removeu 172.403 usos de `ctx.xer`; `ctr_as_local` 32.637;
   `non_volatile_as_local` removeu **23.857 chamadas** a `__savegprlr_*`/`__restgprlr_*`. Só dois helpers
   (`__restgprlr_29`, `__savegprlr_29`) consumiam **~14 % do main thread**
-  (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/toolchain.md:52-62`). O GH3 tem `non_volatile_as_local = false`
+  (`~/gh3-refs/nfsmw-nx/docs/toolchain.md:52-62`). O GH3 tem `non_volatile_as_local = false`
   (`config/gh3_functions.toml:2-5`).
 - **LTO**: `-flto -fno-fat-lto-objects` no jogo e no app, link `-flto=2 -flto-partition=balanced`; o link
-  precisa de muita memória (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/toolchain.md:107-111`; `/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/CMakeLists.txt:206-222`). O GH3
+  precisa de muita memória (`~/gh3-refs/nfsmw-nx/docs/toolchain.md:107-111`; `~/gh3-refs/nfsmw-nx/app/CMakeLists.txt:206-222`). O GH3
   usa `-flto=6` (`cmake/switch.cmake:38-43,64-66`).
 - **PGO**: build de gravação levou **66 min**, NRO de 82,7 MB, 16 MB de contadores; dump a cada 3 min via
   `__gcov_dump`/`__gcov_reset`. Armadilhas: `-fno-profile-values` obrigatório (o profiler de chamada indireta
   lê `tpidr_el0`, que é 0 no Horizon e derrubava antes do `main`) e `-fprofile-correction` obrigatório
-  (contadores multi-thread ficam negativos) (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/toolchain.md:113-152`). O GH3 já replica as duas
+  (contadores multi-thread ficam negativos) (`~/gh3-refs/nfsmw-nx/docs/toolchain.md:113-152`). O GH3 já replica as duas
   (`cmake/switch.cmake:67-98`).
 - **PGO + LTO expuseram strict aliasing no xxHash**: `XXH3_64bits` foi inlineado no key builder e o GCC leu a
   chave antes do último write; as chaves levavam 4 bytes de lixo e as texturas subiam **10× mais**
   (**17.075 uploads contra 1.743**). Correção: `XXH_FORCE_MEMORY_ACCESS 0` + checagem em runtime + script que
-  verifica o código compilado (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/toolchain.md:168-185`).
+  verifica o código compilado (`~/gh3-refs/nfsmw-nx/docs/toolchain.md:168-185`).
 - **Ordenação de funções**: 53,5 MB de código, i-cache de 48 KB e TLB pequeno; código quente espalhado força
   page-table walk em cada jump longe. `--section-ordering-file` com lista de stack sampling. Armadilha: o
   linker coloca a lista **antes** do `KEEP(*(.crt0))`; 4 builds não bootaram com `memcpy` no endereço 0 e
   `_start` deslocado. A primeira linha de `.text` tem de ser `KEEP (*(.crt0))`, e todo release confere
-  `_start == 0` (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/toolchain.md:154-166`; `/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/CMakeLists.txt:206-213,271-275`). O GH3
+  `_start == 0` (`~/gh3-refs/nfsmw-nx/docs/toolchain.md:154-166`; `~/gh3-refs/nfsmw-nx/app/CMakeLists.txt:206-213,271-275`). O GH3
   não tem `--section-ordering-file` no `cmake/switch.cmake`.
 - **Ganho combinado medido**: passo 5 (CPU por draw + 460,8 MHz) = 30,3 FPS; passo 6 (diretas + LTO + PGO +
   ordenação) = **~34 FPS**; passo 7 (funções nativas) = **35,4 FPS**. Não há ganho isolado de LTO, PGO ou
-  ordenação publicado (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/performance-history.md:99-147`).
+  ordenação publicado (`~/gh3-refs/nfsmw-nx/docs/performance-history.md:99-147`).
 - **O2 vs O3**: `-O3` incha o código (53 MB) contra i-cache de 48 KB; existe a opção `NFSMW_RECOMP_O2`, mas
-  **não há resultado medido** publicado (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/app/CMakeLists.txt:263-269`). **Proposto, não medido.**
+  **não há resultado medido** publicado (`~/gh3-refs/nfsmw-nx/app/CMakeLists.txt:263-269`). **Proposto, não medido.**
 - **Vetorização e correção**: o project8 desliga `-fno-tree-slp-vectorize -fno-tree-vectorize` no código
   recompilado porque o GCC fundia pares de cópias de 64 bits do contexto em q-register e uma page fault no
   meio voltava com **q31 zerado**, causando crash na loading screen. O GH3 já adotou
-  (`/Users/guillermemanhaes/gh3-refs/project8-sw/src/game/cmake/switch.cmake:31-37`; `cmake/switch.cmake:34-37`).
+  (`~/gh3-refs/project8-sw/src/game/cmake/switch.cmake:31-37`; `cmake/switch.cmake:34-37`).
 - **Funções nativas do jogo**: material 2–4 % e efeito ~5 % do game thread; visibilidade 82.000 chamadas/s;
   matrizes 595→394 instruções e 265→78 acessos; resultado 35,4 FPS, pior trecho 27,6→30,0 e frames ≥60 ms
-  caíram de ~24 para 7 (−70 %) (`/Users/guillermemanhaes/gh3-refs/nfsmw-nx/docs/performance-history.md:132-147`).
+  caíram de ~24 para 7 (−70 %) (`~/gh3-refs/nfsmw-nx/docs/performance-history.md:132-147`).
 
 ### Inferences
 

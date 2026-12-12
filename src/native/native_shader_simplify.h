@@ -146,7 +146,9 @@ inline Outcome Simplify(std::vector<uint32_t>& binary) {
     outcome.reason = Outcome::Fallback::kTooSmall;
     return outcome;
   }
-  if (!detail::IsValidModule(binary)) {
+  // Evita uma validação SPIR-V completa na entrada quando o módulo não tem nenhum padrão para
+  // reescrever (100% dos shaders de GH3); se houver modificação, a saída continua validada abaixo.
+  if (!spirv_opt::IsPlausibleSpirv(binary)) {
     outcome.fallback = true;
     outcome.reason = Outcome::Fallback::kInvalidInput;
     return outcome;

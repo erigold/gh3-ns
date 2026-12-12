@@ -1,3 +1,4 @@
+from pathlib import Path
 import re
 
 # A versão do NRO (Homebrew Menu) era fixa em 0.1.0 desde o primeiro build. Agora <marco>-<commit>
@@ -19,6 +20,5 @@ def test_version_fits_the_nacp_field():
     assert len("99.99.99-0123456") <= 16
 
 
-def test_docs_pass_the_commit_into_the_docker_build():
-    for doc in ("README.md", "AGENTS.md"):
-        assert "GH3_GIT_SHA=$(git rev-parse --short=7 HEAD)" in open(doc).read(), doc
+def test_readme_passes_the_commit_into_the_docker_build():
+    assert "GH3_GIT_SHA=$(git rev-parse --short=7 HEAD)" in Path("README.md").read_text()

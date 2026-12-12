@@ -34,7 +34,7 @@ superfície de resolve amostrada noutro tamanho, textura streamada) não é test
 `build/switch/gh3.nro` = `0x3d98000` (64.633.926 B), sha256
 `289757d77745f1c76efd23272401f470e3932f29fd41aabdafd9aae6752f450f`, copiado para
 `out/sd/switch/gh3-nx/gh3-nx.nro` (mesmo hash). FTP do Switch recusou conexão nesta sessão
-(`192.168.3.105:5000`), então o envio ficou pendente.
+(`<switch-ip>:5000`), então o envio ficou pendente.
 
 ## Como usar no Switch
 No `gh3.toml` ao lado do NRO:

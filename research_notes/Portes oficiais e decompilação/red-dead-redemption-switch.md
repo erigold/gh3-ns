@@ -154,7 +154,7 @@ A diferença central é **acesso ao código-fonte e ao pipeline de assets**. A D
 - A Double Eleven teve liberdade para **mexer no áudio de baixo nível e nos "new-gen SDKs"** no RDR — [LinkedIn](https://linkedin.com/in/felypefernandes)
 - O port de PC (2024) feito pelo mesmo estúdio adicionou **DRS, DLSS/FSR, frame gen, draw distance maior, sombras com contact hardening e DX12** — mudanças que não existem no Switch de 2023 — [Digital Foundry, PC](https://www.digitalfoundry.net/articles/digitalfoundry-2024-red-dead-redemption-pc-tech-review)
 - O Switch 2 (2025) é um **app nativo separado**, com DLSS, 60 FPS, 16x AF, LOD maior e CHSS — [Digital Foundry](https://www.digitalfoundry.net/news/2025/12/red-dead-redemption-on-switch-2-a-great-dlss60fps-combo)
-- Contexto do projeto do usuário: o GH3 usa **ReXGlue (PPC→C++→ARM64)** e um **renderer Vulkan nativo (project8-sw/NVK)**, escolhido em runtime por `--gh3_renderer=native`; o caminho emulado (Xenos) fica em ~5 FPS — [AGENTS.md do repositório](/Users/guillermemanhaes/gh3-nx/AGENTS.md)
+- Contexto do projeto do usuário: o GH3 usa **ReXGlue (PPC→C++→ARM64)** e um **renderer Vulkan nativo (project8-sw/NVK)**, escolhido em runtime por `--gh3_renderer=native`; o caminho emulado (Xenos) fica em ~5 FPS — [AGENTS.md do repositório](~/gh3-nx/AGENTS.md)
 
 ### Inferences
 **Quadro comparativo [inferência, com base nos itens citados acima]:**

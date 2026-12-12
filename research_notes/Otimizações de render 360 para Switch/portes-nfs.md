@@ -1,6 +1,6 @@
 # Portes NFS de 360 para Switch: render, desempenho e o que serve ao GH3-nx
 
-Escopo: portes/recomplicações/decomplicações de NFS Most Wanted, Underground, Underground 2 e Carbon; como desenham; números documentados; correções de imagem. Pesquisa feita em 2026-10-19. Cópia local do `nfsmw-nx` analisada em `/Users/guillermemanhaes/gh3-refs/nfsmw-nx` (commit `be2d4c6`, 2026-10-10).
+Escopo: portes/recomplicações/decomplicações de NFS Most Wanted, Underground, Underground 2 e Carbon; como desenham; números documentados; correções de imagem. Pesquisa feita em 2026-10-19. Cópia local do `nfsmw-nx` analisada em `~/gh3-refs/nfsmw-nx` (commit `be2d4c6`, 2026-10-10).
 
 ## 1. Quais jogos NFS têm portes, recomplicações ou decomplaçãos — e de qual plataforma?
 

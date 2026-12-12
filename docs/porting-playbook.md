@@ -946,3 +946,29 @@ bloco de descritores, reaproveitado no `tb_hit`), e o log sai antes de `SubmitDr
 constant do draw está disponível (não em `SubmitDraw`/`ExecuteDrawCommand`, que podem rodar na thread de
 gravação). A formatação pura fica em `src/native/native_texture_log.h`, com `tests/test_texture_log.py`.
 Ligar `gh3_native_rt_trace` junto ajuda a ver a ordem passada → resolve → cópia.
+
+
+## 15. Cadência 30 FPS no Switch, fila Vulkan pós-conquista e cache frio (2026-12-12)
+
+Quatro sintomas resolvidos no fechamento do PERF PASS 720p (ver [docs/sessions/2026-12-12-switch-perf-pass.md](sessions/2026-12-12-switch-perf-pass.md)):
+
+- **Quadros repetidos após a primeira conquista (`present fence wait` 8.700–9.500 ms/10 s):**
+  `AchievementToastDialog` ficava registrado em `ImGuiDrawer::dialogs_` após esvaziar a fila, e sem pacer
+  de UI no Switch pedia repintura contínua a ~60 Hz sobre a fila unificada Vulkan. **Ação:**
+  `patches/rexglue-local/0011-switch-achievement-toast-repaint.patch` desanexa o diálogo ao esvaziar a
+  fila e desabilita repintura contínua no Switch (`present fence wait` cai para `0,0 ms/10 s`).
+- **Misses `step(2,2)` residuais no Backyard Bash (`sub_822BF0F8`, unidade 100):**
+  O gate de vblank do guest operava com passo 1 enquanto a cadência portátil trava em 2 vblanks.
+  **Ação:** compilar com `-DGH3_SWITCH_JOB_WAITS=ON` e rodar com `--gh3_recovery_vblank_step=2` (reduziu
+  misses agregados em 4 partidas para `1,56/1k`, `0` eventos >= 100 ms).
+- **Especialização de signos em 720p (`--gpu_specialize_texture_signs=true`):**
+  Validada em A/B controlado no Backyard Bash: desligá-la eleva a GPU de `15,9–18,4 ms` para
+  `19,1–21,5 ms` com dezenas de quadros lentos (`>= 50 ms`). **Ação:** manter ligada e isolar o manifesto
+  e o cache do driver em versão `0x107` (separada de `0x103`).
+- **Pausas de 129–164 ms na SD com `0 shaders / 0 pipelines` e partida fria (0 KiB):**
+  `SavePrewarmManifest`/`SaveDriverCache`, `spdlog` rotativo e 3 validações SPIR-V redundantes travavam a
+  thread do anel. **Ação:** remover validações redundantes (`1,64×` mais rápido, `130/130` bit-exato),
+  mover gravações de cache para `CacheWriterThread` persistente e logs para `NonBlockingFileSink`
+  (`0012-switch-nonblocking-file-sink.patch`). Pré-traduzir globalmente os 4.367 microcódigos no boot foi
+  **descartado** (saturação de I/O na SD e aquecimento).
+

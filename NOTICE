@@ -44,6 +44,15 @@ src/rexglue_script_input.h e src/parity_capture.h
 O pacote do SD (tools/make_sd_package.sh) é só para uso pessoal: o NRO contém a
 tradução do executável do jogo (generated/) e não pode ser publicado.
 
+Dependências obtidas durante o build
+  ReXGlue SDK usa BSD-3-Clause. A árvore Mesa/NVK contém componentes sob
+  licenças permissivas, predominantemente MIT. libnx e switch-tools usam ISC.
+  SPIRV-Tools e MoltenVK usam Apache-2.0. glslang reúne licenças por componente
+  e SDL usa zlib. O código FFmpeg usa LGPL-2.1-or-later como base, com
+  licenças adicionais por componente conforme o LICENSE.md do submódulo.
+  Os scripts obtêm essas dependências das respectivas origens. Consulte as
+  licenças próprias de cada árvore pelos detalhes e avisos aplicáveis.
+
 O texto da GPL-3.0 está em LICENSE.
 
 Este repositório não distribui imagem de disco, executável original nem arquivos

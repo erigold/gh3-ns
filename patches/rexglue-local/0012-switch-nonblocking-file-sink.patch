@@ -1,0 +1,198 @@
+diff --git a/src/core/logging.cpp b/src/core/logging.cpp
+index b03e3579..2a156aed 100644
+--- a/src/core/logging.cpp
++++ b/src/core/logging.cpp
+@@ -12,12 +12,16 @@
+ #include <algorithm>
+ #include <cctype>
+ #include <charconv>
++#include <condition_variable>
+ #include <filesystem>
+ #include <mutex>
++#include <thread>
+ #include <unordered_map>
+ #include <vector>
+ 
++#include <spdlog/details/log_msg_buffer.h>
+ #include <spdlog/sinks/rotating_file_sink.h>
++#include <spdlog/sinks/sink.h>
+ #include <spdlog/sinks/stdout_color_sinks.h>
+ 
+ #include <toml++/toml.hpp>
+@@ -27,6 +31,12 @@
+ #include <rex/platform.h>
+ #include <rex/platform/env.h>
+ 
++#if REX_PLATFORM_SWITCH
++extern "C" {
++#include <switch/kernel/svc.h>
++}
++#endif
++
+ #if REX_PLATFORM_WIN32
+ #include <spdlog/sinks/msvc_sink.h>
+ #else
+@@ -147,6 +157,117 @@ std::shared_ptr<spdlog::logger> CreateCategoryLogger(const std::string& name) {
+   return logger;
+ }
+ 
++#if REX_PLATFORM_SWITCH
++// Wraps a file sink so logging/flushing threads (e.g. GPU ring, Main) never block on SD card
++// fflush/fwrite stalls. A low-priority background thread performs all file I/O, supports
++// synchronous DrainAndFlush() for explicit shutdown/flush checkpoints, and drains cleanly on
++// destruction.
++class NonBlockingFileSink final : public spdlog::sinks::sink {
++ public:
++  static constexpr size_t kMaxQueuedMessages = 16384;
++
++  explicit NonBlockingFileSink(std::shared_ptr<spdlog::sinks::sink> inner)
++      : inner_(std::move(inner)), worker_([this]() { Run(); }) {}
++
++  ~NonBlockingFileSink() override {
++    {
++      std::lock_guard<std::mutex> lock(mutex_);
++      stop_ = true;
++    }
++    cv_.notify_one();
++    if (worker_.joinable()) {
++      worker_.join();
++    }
++  }
++
++  void log(const spdlog::details::log_msg& msg) override {
++    {
++      std::lock_guard<std::mutex> lock(mutex_);
++      if (stop_ || queue_.size() >= kMaxQueuedMessages) return;
++      queue_.emplace_back(msg);
++    }
++    cv_.notify_one();
++  }
++
++  void flush() override {
++    {
++      std::lock_guard<std::mutex> lock(mutex_);
++      if (stop_) return;
++      flush_requested_ = true;
++    }
++    cv_.notify_one();
++  }
++
++  // Called only on explicit FlushLogging()/ShutdownLogging() outside gameplay.
++  void DrainAndFlush() {
++    uint64_t target = 0;
++    {
++      std::unique_lock<std::mutex> lock(mutex_);
++      if (stop_) return;
++      target = ++flush_seq_;
++      flush_requested_ = true;
++      cv_.notify_one();
++      done_cv_.wait(lock, [this, target]() { return stop_ || completed_seq_ >= target; });
++    }
++  }
++
++  void set_pattern(const std::string& pattern) override { inner_->set_pattern(pattern); }
++
++  void set_formatter(std::unique_ptr<spdlog::formatter> sink_formatter) override {
++    inner_->set_formatter(std::move(sink_formatter));
++  }
++
++ private:
++  void Run() {
++    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3D);
++    std::vector<spdlog::details::log_msg_buffer> local;
++    local.reserve(64);
++    while (true) {
++      bool do_flush = false;
++      bool stopping = false;
++      uint64_t seq = 0;
++      {
++        std::unique_lock<std::mutex> lock(mutex_);
++        cv_.wait(lock, [this]() { return stop_ || !queue_.empty() || flush_requested_; });
++        local.swap(queue_);
++        do_flush = flush_requested_;
++        flush_requested_ = false;
++        seq = flush_seq_;
++        stopping = stop_;
++      }
++      if (!local.empty()) {
++        for (const auto& item : local) {
++          inner_->log(item);
++        }
++        local.clear();
++      }
++      if (do_flush || stopping) {
++        inner_->flush();
++        {
++          std::lock_guard<std::mutex> lock(mutex_);
++          if (seq > completed_seq_) completed_seq_ = seq;
++        }
++        done_cv_.notify_all();
++      }
++      if (stopping) {
++        break;
++      }
++    }
++  }
++
++  std::shared_ptr<spdlog::sinks::sink> inner_;
++  std::mutex mutex_;
++  std::condition_variable cv_;
++  std::condition_variable done_cv_;
++  std::vector<spdlog::details::log_msg_buffer> queue_;
++  bool flush_requested_ = false;
++  bool stop_ = false;
++  uint64_t flush_seq_ = 0;
++  uint64_t completed_seq_ = 0;
++  std::thread worker_;
++};
++#endif
++
+ }  // namespace
+ 
+ void InitLoggingEarly() {
+@@ -237,12 +358,18 @@ void InitLogging(const LogConfig& config_in) {
+     resolved_path = NextSequentialLogPath(log_dir, config.app_name).string();
+   }
+   if (!resolved_path.empty()) {
+-    auto sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
++    auto raw_sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
+         resolved_path, static_cast<size_t>(REXCVAR_GET(log_max_file_size_mb)) * 1024 * 1024,
+         static_cast<size_t>(REXCVAR_GET(log_max_files)), false);
++    raw_sink->set_level(spdlog::level::trace);
++    raw_sink->set_pattern(config.file_pattern);
++#if REX_PLATFORM_SWITCH
++    auto sink = std::make_shared<NonBlockingFileSink>(std::move(raw_sink));
+     sink->set_level(spdlog::level::trace);
+-    sink->set_pattern(config.file_pattern);
+-    g_file_sink = sink;
++    g_file_sink = std::move(sink);
++#else
++    g_file_sink = std::move(raw_sink);
++#endif
+   }
+ 
+   g_extra_sinks = config.extra_sinks;
+@@ -300,10 +427,19 @@ void ShutdownLogging() {
+ }
+ 
+ void FlushLogging() {
+-  std::lock_guard lock(g_mutex);
+-  for (auto& entry : g_registry)
+-    if (entry.logger)
+-      entry.logger->flush();
++  std::shared_ptr<spdlog::sinks::sink> file_sink;
++  {
++    std::lock_guard lock(g_mutex);
++    for (auto& entry : g_registry)
++      if (entry.logger)
++        entry.logger->flush();
++    file_sink = g_file_sink;
++  }
++#if REX_PLATFORM_SWITCH
++  if (auto* async_sink = dynamic_cast<NonBlockingFileSink*>(file_sink.get())) {
++    async_sink->DrainAndFlush();
++  }
++#endif
+ }
+ 
+ LogCategoryId RegisterLogCategory(const char* name) {

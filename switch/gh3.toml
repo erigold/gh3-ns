@@ -71,6 +71,8 @@ gh3_native_scene_cas_sharpness = 0.2
 # guardar o resultado em cache, não desligar.
 gh3_native_spirv_opt = true
 gh3_native_shader_simplify = true
+# Compila no primeiro uso para desenhar a pista e as notas desde o início, mesmo com cache vazio.
+gh3_native_async_pipelines = false
 # Loga a contagem de cedências a cada 4096. Diagnóstico.
 gh3_guest_waits_stats = false
 

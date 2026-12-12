@@ -66,6 +66,21 @@ struct Outcome {
   uint32_t after = 0;
 };
 
+inline bool IsPlausibleSpirv(const std::vector<uint32_t>& binary) {
+  if (binary.size() < 5 || binary[0] != 0x07230203u) {
+    return false;
+  }
+  size_t i = 5;
+  while (i < binary.size()) {
+    const uint32_t words = binary[i] >> 16;
+    if (!words || words > binary.size() - i) {
+      return false;
+    }
+    i += words;
+  }
+  return i == binary.size();
+}
+
 // Otimiza o módulo no lugar. Devolve o resultado e, em fallback, deixa `binary` exatamente como
 // veio (o otimizador escreve numa cópia). O trabalho é pesado (dezenas de ms por shader), então
 // roda uma vez por tradução, nunca por quadro.
@@ -78,25 +93,27 @@ inline Outcome Optimize(std::vector<uint32_t>& binary) {
     outcome.reason = Outcome::Fallback::kTooSmall;
     return outcome;
   }
+  if (!IsPlausibleSpirv(binary)) {
+    outcome.fallback = true;
+    outcome.reason = Outcome::Fallback::kInvalidInput;
+    return outcome;
+  }
   const spv_target_env env = TargetEnvFor(binary);
   // O tradutor do Xenia gera o XeSystemConstants com membros fora dos offsets de 16 do layout
   // padrão (arrays de vec4 em offset 28): o SDK pede VK_EXT_scalar_block_layout no dispositivo
   // (vulkan_device.cpp, features_1_2.scalarBlockLayout), então o validador tem que checar com essa
   // feature ligada. Sem isso todo shader cai em fallback.
+  // Evitamos validar o módulo 3x (entrada + interno do Optimizer::Run + saída): checamos a
+  // estrutura na entrada e validamos o módulo final uma única vez como rede de segurança.
   spvtools::ValidatorOptions validator_options;
   validator_options.SetScalarBlockLayout(true);
-  spvtools::SpirvTools tools(env);
-  if (!tools.IsValid() || !tools.Validate(binary.data(), binary.size(), validator_options)) {
-    outcome.fallback = true;
-    outcome.reason = Outcome::Fallback::kInvalidInput;
-    return outcome;
-  }
   spvtools::Optimizer optimizer(env);
   // Lista do RegisterPerformancePasses: inline, SSA rewrite, CCP, simplify, dead code, copy prop,
   // eliminate local (e o resto do pacote de desempenho do SPIRV-Tools).
   optimizer.RegisterPerformancePasses();
   std::vector<uint32_t> optimized;
   spv_optimizer_options optimizer_options = spvOptimizerOptionsCreate();
+  spvOptimizerOptionsSetRunValidator(optimizer_options, false);
   spvOptimizerOptionsSetValidatorOptions(optimizer_options, validator_options);
   const bool run_ok =
       optimizer.Run(binary.data(), binary.size(), &optimized, optimizer_options);

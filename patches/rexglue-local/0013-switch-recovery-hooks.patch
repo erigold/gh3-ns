@@ -1,0 +1,120 @@
+diff --git a/include/rex/system/gh3_queue_lock_signal.h b/include/rex/system/gh3_queue_lock_signal.h
+new file mode 100644
+index 00000000..bf81d4c7
+--- /dev/null
++++ b/include/rex/system/gh3_queue_lock_signal.h
+@@ -0,0 +1,27 @@
++#pragma once
++
++#include <cstdint>
++
++namespace gh3::jobs {
++
++inline thread_local bool wake_one_for_queue_lock = false;
++
++class QueueLockSignalScope {
++ public:
++  QueueLockSignalScope(uint32_t address, bool enabled)
++      : previous_(wake_one_for_queue_lock) {
++    wake_one_for_queue_lock = enabled && address == 0x82C5F5BC;
++  }
++  ~QueueLockSignalScope() { wake_one_for_queue_lock = previous_; }
++  QueueLockSignalScope(const QueueLockSignalScope&) = delete;
++  QueueLockSignalScope& operator=(const QueueLockSignalScope&) = delete;
++
++ private:
++  bool previous_;
++};
++
++inline bool NotifyOne(bool manual_reset) {
++  return wake_one_for_queue_lock && !manual_reset;
++}
++
++}  // namespace gh3::jobs
+diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
+index 6cd174a9..c62b7122 100644
+--- a/src/core/threading_posix.cpp
++++ b/src/core/threading_posix.cpp
+@@ -1,3 +1,4 @@
++#include <rex/system/gh3_queue_lock_signal.h>
+ /**
+  * @file        core/threading_posix.cpp
+  * @brief       POSIX platform threading implementations
+@@ -523,7 +524,11 @@ class PosixCondition<Event> : public PosixConditionBase {
+   bool Signal() override {
+     auto lock = std::unique_lock<std::mutex>(mutex_);
+     signal_ = true;
+-    cond_.notify_all();
++    if (gh3::jobs::NotifyOne(manual_reset_)) {
++      cond_.notify_one();
++    } else {
++      cond_.notify_all();
++    }
+     return true;
+   }
+ 
+diff --git a/src/input/switch/switch_input_driver.cpp b/src/input/switch/switch_input_driver.cpp
+index 5a17b8a5..f4052585 100644
+--- a/src/input/switch/switch_input_driver.cpp
++++ b/src/input/switch/switch_input_driver.cpp
+@@ -561,6 +561,7 @@ void SwitchInputDriver::Poll(size_t index) {
+  */
+ /* From the profiler (switch_perf.cpp): turns the GPU A/B test lap on and off. */
+ extern "C" void RexSwitchPerfToggleAb(void);
++extern "C" bool Gh3RequestSwapExport() __attribute__((weak));
+ /* From the draw census (draw_census.cc): captures the next frames. */
+ extern "C" void RexSwitchCensusRequest(void);
+ 
+@@ -611,7 +612,7 @@ void SwitchInputDriver::DispatchMenuShortcuts(Slot& slot, uint64_t held) {
+   const uint64_t kBitAb = uint64_t(1) << 8;
+   const bool ab_ahora = modificador && (held & HidNpadButton_ZL) != 0;
+   const bool ab_antes = (slot.menu_shortcuts & kBitAb) != 0;
+-  if (ab_ahora && !ab_antes) {
++  if (ab_ahora && !ab_antes && !(Gh3RequestSwapExport && Gh3RequestSwapExport())) {
+     RexSwitchPerfToggleAb();
+     REXLOG_INFO("menu shortcut: GPU A/B lap");
+   }
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp b/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp
+index db026051..bd6f03c6 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp
+@@ -1,3 +1,5 @@
++#include <rex/system/gh3_queue_lock_signal.h>
++extern "C" bool Gh3RecoveryWakeOne();
+ /**
+  ******************************************************************************
+  * Xenia : Xbox 360 Emulator Research Project                                 *
+@@ -455,6 +457,7 @@ void RtlLeaveCriticalSection_entry(ppc_ptr_t<X_RTL_CRITICAL_SECTION> cs) {
+   cs->owning_thread = 0;
+   if (rex::thread::atomic_dec(&cs->lock_count) != -1) {
+     // There were waiters - wake one of them.
++    const gh3::jobs::QueueLockSignalScope signal_scope(cs.guest_address(), Gh3RecoveryWakeOne());
+     xeKeSetEvent(reinterpret_cast<X_KEVENT*>(cs.host_address()), 1, 0);
+   }
+ }
+diff --git a/src/ui/switch_perf.cpp b/src/ui/switch_perf.cpp
+index e9a0e95d..e9fc604c 100644
+--- a/src/ui/switch_perf.cpp
++++ b/src/ui/switch_perf.cpp
+@@ -54,6 +54,7 @@
+ 
+ extern "C" {
+ void _start(void);
++void Gh3ReportThermalSample(float soc, float board) __attribute__((weak));
+ /* rexglue log folder, ending in '/' (switch_crash_hooks.c). */
+ const char* RexSwitchLogDir(void);
+ /*
+@@ -524,8 +525,11 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
+     }
+     float grados_soc = 0.0f, grados_placa = 0.0f;
+     if (hay_ts) {
+-      tsSessionGetTemperature(&ts_soc, &grados_soc);
+-      tsSessionGetTemperature(&ts_placa, &grados_placa);
++      const Result soc_read = tsSessionGetTemperature(&ts_soc, &grados_soc);
++      const Result board_read = tsSessionGetTemperature(&ts_placa, &grados_placa);
++      if (Gh3ReportThermalSample && R_SUCCEEDED(soc_read) && R_SUCCEEDED(board_read)) {
++        Gh3ReportThermalSample(grados_soc, grados_placa);
++      }
+     }
+     std::fprintf(f,
+                  "     relojes: CPU %.1f MHz, GPU %.1f MHz, memoria %.1f MHz%s | nucleos del proceso %u "

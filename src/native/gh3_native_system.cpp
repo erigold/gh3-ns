@@ -23,6 +23,9 @@
 #include "../guest_pacing_stats.h"
 #include "native_present_wait.h"
 #include "native_renderer.h"
+#ifdef GH3_SWITCH_JOB_WAITS
+#include "../switch_job_waits.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -93,6 +96,10 @@ extern "C" void RexGmSetReadOnlyMapped(bool enabled);
 // emulated path counts its swaps there too).
 extern "C" void RexSwitchPerfCount(unsigned id);
 #endif
+
+REXCVAR_DEFINE_BOOL(gh3_recovery_wake_one, false, "GH3",
+                    "Despertar individual na seção crítica da fila");
+extern "C" bool Gh3RecoveryWakeOne() { return REXCVAR_GET(gh3_recovery_wake_one); }
 
 namespace gh3::native {
 namespace {
@@ -208,6 +215,11 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
       return X_STATUS_UNSUCCESSFUL;
     }
     REXLOG_INFO("[native] Native graphics system (stage A): SDK presenter, no Xenos emulation");
+#ifdef GH3_SWITCH_JOB_WAITS
+    REXLOG_INFO("recovery: wake_one={} worker_wait={} vblank_step={} defer_idle_pump={}",
+                Gh3RecoveryWakeOne(), gh3::jobs::WorkerWaitEnabled(),
+                gh3::jobs::VblankStepOverride(), gh3::jobs::DeferIdlePumpEnabled());
+#endif
     return X_STATUS_SUCCESS;
   }
 

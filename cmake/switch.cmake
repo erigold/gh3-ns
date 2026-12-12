@@ -24,6 +24,23 @@ include("${GH3_GENERATED_DIR}/sources.cmake")
 if(NOT GENERATED_SOURCES)
     message(FATAL_ERROR "generated/default/sources.cmake não lista nenhuma unidade de tradução")
 endif()
+option(GH3_SWITCH_JOB_WAITS "Usar esperas e notificações dos trabalhos do guest no Switch" OFF)
+if(GH3_SWITCH_JOB_WAITS)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    set(_gh3_job_waits_output "${CMAKE_CURRENT_BINARY_DIR}/guest-job-waits")
+    set(_gh3_job_waits_script "${CMAKE_SOURCE_DIR}/tools/prepare_switch_job_waits.py")
+    foreach(_unit IN ITEMS 36 53 59 67 72 75 100 116 117 125)
+        set(_source "${GH3_GENERATED_DIR}/gh3_recomp.${_unit}.cpp")
+        list(REMOVE_ITEM GENERATED_SOURCES "${_source}")
+        list(APPEND _gh3_job_waits_inputs "${_source}")
+        list(APPEND _gh3_job_waits_sources "${_gh3_job_waits_output}/gh3_recomp.${_unit}.cpp")
+    endforeach()
+    add_custom_command(OUTPUT ${_gh3_job_waits_sources}
+        COMMAND Python3::Interpreter "${_gh3_job_waits_script}" "${GH3_GENERATED_DIR}" "${_gh3_job_waits_output}"
+        DEPENDS "${_gh3_job_waits_script}" ${_gh3_job_waits_inputs}
+        VERBATIM)
+    list(APPEND GENERATED_SOURCES ${_gh3_job_waits_sources})
+endif()
 add_library(gh3_recomp OBJECT ${GENERATED_SOURCES})
 target_include_directories(gh3_recomp PRIVATE
     "${CMAKE_SOURCE_DIR}"
@@ -53,10 +70,17 @@ endif()
 # --whole-archive), então o renderer nativo e a GPU emulada linkam direto nele; não existe a
 # cópia OBJECT gh3_gpu_xenos do build do Mac.
 add_executable(gh3 src/main.cpp
+    src/switch_audio_probe.cpp
+    src/switch_pcm_credits.cpp
     src/native/gh3_native_system.cpp
     src/native/native_renderer.cpp
     src/native/native_textures.cpp
     src/native/native_geometry_shaders.cpp)
+if(GH3_SWITCH_JOB_WAITS)
+    target_sources(gh3 PRIVATE src/switch_job_waits.cpp)
+    target_compile_definitions(gh3 PRIVATE GH3_SWITCH_JOB_WAITS=1)
+endif()
+target_link_options(gh3 PRIVATE "LINKER:--wrap=audoutAppendAudioOutBuffer")
 target_include_directories(gh3 PRIVATE
     "${CMAKE_SOURCE_DIR}"
     "${CMAKE_SOURCE_DIR}/src"

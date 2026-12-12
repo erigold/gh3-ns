@@ -1,0 +1,592 @@
+diff --git a/include/rex/input/guitar_motion.h b/include/rex/input/guitar_motion.h
+--- a/include/rex/input/guitar_motion.h
++++ b/include/rex/input/guitar_motion.h
+@@ -1,7 +1,10 @@
+ #pragma once
+ 
++#include <algorithm>
+ #include <cmath>
++extern "C" {
+ #include <switch/services/hid.h>
++}
+ 
+ #include <rex/input/guitar_alt.h>
+ 
+@@ -22,14 +25,20 @@
+   return sample;
+ }
+ 
+-inline int16_t GuitarRyFromSyntheticSixAxis(const HidSixAxisSensorState& sample,
+-                                            GuitarMotionRange range) {
+-  const double pitch_deg = static_cast<double>(sample.angle.x) * 360.0;
+-  if (!(sample.attributes & HidSixAxisSensorAttribute_IsConnected) ||
+-      !std::isfinite(pitch_deg) || !(range.full_deg > range.start_deg)) {
++enum class GuitarMotionMode { kDisabled, kSynthetic, kPhysical };
++
++constexpr GuitarMotionMode SelectGuitarMotion(bool guitar, bool synthetic, bool physical) {
++  if (!guitar || synthetic == physical) {
++    return GuitarMotionMode::kDisabled;
++  }
++  return physical ? GuitarMotionMode::kPhysical : GuitarMotionMode::kSynthetic;
++}
++
++inline int16_t GuitarRyFromPitchDegrees(double pitch_deg, GuitarMotionRange range) {
++  if (!std::isfinite(pitch_deg) || !std::isfinite(range.start_deg) ||
++      !std::isfinite(range.full_deg) || !(range.full_deg > range.start_deg)) {
+     return kGuitarAltRestRy;
+   }
+-
+   const double travel = std::clamp((pitch_deg - range.start_deg) /
+                                    (range.full_deg - range.start_deg),
+                                    0.0, 1.0);
+@@ -37,4 +46,12 @@
+                                          travel * (32767 - kGuitarAltRestRy)));
+ }
+ 
++inline int16_t GuitarRyFromSyntheticSixAxis(const HidSixAxisSensorState& sample,
++                                           GuitarMotionRange range) {
++  if (!(sample.attributes & HidSixAxisSensorAttribute_IsConnected)) {
++    return kGuitarAltRestRy;
++  }
++  return GuitarRyFromPitchDegrees(static_cast<double>(sample.angle.x) * 360.0, range);
++}
++
+ }  // namespace rex::input
+diff --git a/include/rex/input/switch/guitar_motion_sensor.h b/include/rex/input/switch/guitar_motion_sensor.h
+new file mode 100644
+--- /dev/null
++++ b/include/rex/input/switch/guitar_motion_sensor.h
+@@ -0,0 +1,119 @@
++#pragma once
++
++#include <rex/input/guitar_motion.h>
++
++namespace rex::input::nx {
++
++constexpr uint64_t kGuitarSensorMaxAgeNs = 100'000'000;
++
++// Experimental tilt from the gravity vector. A fixed neutral attitude is
++// learned from a quiet interval after each connection or loss of valid data.
++class PhysicalGuitarTilt {
++ public:
++  PhysicalGuitarTilt(GuitarMotionRange range, bool y_axis, bool invert)
++      : range_(range), y_axis_(y_axis), invert_(invert) {}
++
++  void Reset(bool keep_rest = false) {
++    ClearPose();
++    have_sequence_ = false;
++    have_rest_ = keep_rest && have_rest_;
++  }
++
++  void Update(const HidSixAxisSensorState& sample, uint64_t now_ns) {
++    const auto& a = sample.acceleration;
++    const double gravity = NormSquared(a);
++    const double u = y_axis_ ? a.z : a.y;
++    const double v = y_axis_ ? a.x : a.z;
++    if (!(sample.attributes & HidSixAxisSensorAttribute_IsConnected) ||
++        !(gravity >= 0.75 * 0.75 && gravity <= 1.25 * 1.25) || u*u + v*v < 0.09) {
++      ClearPose();
++      return;
++    }
++    if (have_sequence_ && sample.sampling_number == sequence_) {
++      if (now_ns - latest_ns_ > kGuitarSensorMaxAgeNs) {
++        ClearPose();
++      }
++      return;
++    }
++    if (have_sequence_ && (sample.sampling_number < sequence_ ||
++                           now_ns - latest_ns_ > kGuitarSensorMaxAgeNs)) {
++      ClearPose();
++    }
++    have_sequence_ = true;
++    sequence_ = sample.sampling_number;
++    latest_ns_ = now_ns;
++    const double angle = std::atan2(v, u) * 57.29577951308232;
++    if (!calibrated_) {
++      LearnRest(angle, gravity, NormSquared(sample.angular_velocity), now_ns);
++      return;
++    }
++    const double displacement = std::remainder(angle - rest_deg_, 360.0);
++    const double directed = invert_ ? -displacement : displacement;
++    filtered_deg_ += 0.35 * std::remainder(directed - filtered_deg_, 360.0);
++    filtered_deg_ = std::remainder(filtered_deg_, 360.0);
++    ry_ = GuitarRyFromPitchDegrees(filtered_deg_, range_);
++  }
++
++  bool calibrated() const { return calibrated_; }
++  uint64_t last_sample_ns() const { return latest_ns_; }
++  uint64_t sequence() const { return sequence_; }
++  double rest_deg() const { return rest_deg_; }
++  double pitch_deg() const { return filtered_deg_; }
++  int16_t Ry(uint64_t now_ns) const {
++    return calibrated_ && now_ns - latest_ns_ <= kGuitarSensorMaxAgeNs ? ry_ : kGuitarAltRestRy;
++  }
++
++ private:
++  static double NormSquared(const HidVector& v) {
++    return double(v.x)*v.x + double(v.y)*v.y + double(v.z)*v.z;
++  }
++
++  void ClearPose() {
++    calibrated_ = false;
++    rest_samples_ = 0;
++    filtered_deg_ = 0;
++    ry_ = kGuitarAltRestRy;
++  }
++
++  void LearnRest(double angle, double gravity, double gyro, uint64_t now_ns) {
++    if ((have_rest_ && std::abs(std::remainder(angle - rest_deg_, 360.0)) > 5.0) ||
++        !(gravity >= 0.85 * 0.85 && gravity <= 1.15 * 1.15 && gyro <= 0.05 * 0.05)) {
++      rest_samples_ = 0;
++      return;
++    }
++    const double offset = std::remainder(angle - quiet_origin_deg_, 360.0);
++    if (!rest_samples_ || std::abs(offset) > 3.0) {
++      quiet_origin_deg_ = angle;
++      rest_sum_deg_ = 0;
++      quiet_since_ns_ = now_ns;
++      rest_samples_ = 1;
++      return;
++    }
++    rest_sum_deg_ += offset;
++    if (++rest_samples_ >= 8 && now_ns - quiet_since_ns_ >= 250'000'000) {
++      if (!have_rest_) {
++        rest_deg_ = std::remainder(quiet_origin_deg_ + rest_sum_deg_ / rest_samples_, 360.0);
++        have_rest_ = true;
++      }
++      calibrated_ = true;
++    }
++  }
++
++  GuitarMotionRange range_;
++  bool y_axis_;
++  bool invert_;
++  bool calibrated_ = false;
++  bool have_sequence_ = false;
++  bool have_rest_ = false;
++  uint64_t sequence_ = 0;
++  uint64_t latest_ns_ = 0;
++  uint64_t quiet_since_ns_ = 0;
++  unsigned rest_samples_ = 0;
++  double quiet_origin_deg_ = 0;
++  double rest_sum_deg_ = 0;
++  double rest_deg_ = 0;
++  double filtered_deg_ = 0;
++  int16_t ry_ = kGuitarAltRestRy;
++};
++
++}  // namespace rex::input::nx
+diff --git a/include/rex/input/switch/switch_input_driver.h b/include/rex/input/switch/switch_input_driver.h
+--- a/include/rex/input/switch/switch_input_driver.h
++++ b/include/rex/input/switch/switch_input_driver.h
+@@ -19,6 +19,18 @@
+ 
+ namespace rex::input::nx {
+ 
++enum class GuitarMotionSource { kAuto, kHandheld, kPlayer };
++
++struct GuitarMotionOptions {
++  GuitarMotionSource source;
++  double start_deg;
++  double full_deg;
++  bool y_axis;
++  bool invert;
++  bool left_joycon;
++  bool trace;
++};
++
+ // Polls the pads directly from HID shared memory on the calling guest thread.
+ // Unlike the SDL driver it needs no window and no UI-thread event pump.
+ //
+@@ -33,6 +45,9 @@
+   ~SwitchInputDriver() override;
+ 
+   X_STATUS Setup() override;
++
++  void StartGuitarMotion(GuitarMotionOptions options);
++  int16_t ReadGuitarMotion(DeviceId id);
+ 
+   void EnumerateDevices(std::vector<DeviceInfo>& out) override;
+   X_RESULT GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) override;
+@@ -54,6 +69,7 @@
+   // Holds libnx types, which stay out of this header: switch.h declares global
+   // Thread, Mutex and Event types.
+   struct Slot;
++  class GuitarMotionWorker;
+ 
+   // All of these require mutex_.
+   Slot* FindSlot(DeviceId id);
+@@ -61,6 +77,7 @@
+   /* SDK menus on the gamepad: L+R+D-pad. See the .cpp. */
+   void DispatchMenuShortcuts(Slot& slot, uint64_t held);
+ 
++  std::unique_ptr<GuitarMotionWorker> guitar_motion_;
+   std::mutex mutex_;
+   std::array<std::unique_ptr<Slot>, kSlotCount> slots_;
+   uint32_t connection_counter_ = 0;
+diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
+--- a/src/input/input_system.cpp
++++ b/src/input/input_system.cpp
+@@ -41,12 +41,32 @@
+ REXCVAR_DEFINE_BOOL(input_guitar_motion_synthetic, false, "Input",
+                    "Use right-stick Y as a synthetic SixAxis pose for guitar tests")
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_BOOL(input_guitar_motion_physical, false, "Input",
++                   "Use a Switch controller sensor for experimental guitar tilt")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_STRING(input_guitar_motion_physical_source, "auto", "Input",
++                     "Physical guitar sensor source: auto, handheld, or assigned player")
++    .allowed({"auto", "handheld", "player"})
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_STRING(input_guitar_motion_physical_axis, "x", "Input",
++                     "Experimental physical tilt axis")
++    .allowed({"x", "y"})
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_BOOL(input_guitar_motion_physical_invert, false, "Input",
++                   "Invert the experimental physical tilt direction")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_BOOL(input_guitar_motion_physical_left, false, "Input",
++                   "Read the left sensor for a detached Joy-Con pair")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_BOOL(input_guitar_motion_physical_trace, false, "Input",
++                   "Log physical guitar sensor state and sampling cost")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+ REXCVAR_DEFINE_DOUBLE(input_guitar_motion_start_deg, 10.0, "Input",
+-                     "Fixture pitch at the beginning of synthetic RY travel")
++                     "Experimental pitch at the beginning of guitar RY travel")
+     .range(0.0, 90.0)
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+ REXCVAR_DEFINE_DOUBLE(input_guitar_motion_full_deg, 55.0, "Input",
+-                     "Fixture pitch at full synthetic RY travel")
++                     "Experimental pitch at full guitar RY travel")
+     .range(0.0, 90.0)
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+ REXCVAR_DEFINE_STRING(input_backend, "switch", "Input", "Input backend: switch")
+@@ -69,6 +89,11 @@
+ #if REX_PLATFORM_SWITCH
+ bool GuitarAltEnabled(uint32_t user_index) {
+   return UseGuitarAlt(REXCVAR_GET(input_guitar_alt), user_index);
++}
++
++GuitarMotionMode ConfiguredGuitarMotion(bool guitar) {
++  return SelectGuitarMotion(guitar, REXCVAR_GET(input_guitar_motion_synthetic),
++                            REXCVAR_GET(input_guitar_motion_physical));
+ }
+ 
+ int16_t SyntheticGuitarRy(int16_t carrier, bool trace) {
+@@ -302,6 +327,21 @@
+   std::vector<DeviceId> ids;
+   assignment_->DevicesForUser(user_index, ids);
+ 
++#if REX_PLATFORM_SWITCH
++  const bool guitar = GuitarAltEnabled(user_index);
++  const auto motion = guitar ? ConfiguredGuitarMotion(true) : GuitarMotionMode::kDisabled;
++  nx::SwitchInputDriver* motion_driver = nullptr;
++  DeviceId motion_device = DeviceId::kInvalid;
++  if (motion == GuitarMotionMode::kPhysical) {
++    for (const auto& driver : drivers_) {
++      motion_driver = dynamic_cast<nx::SwitchInputDriver*>(driver.get());
++      if (motion_driver) {
++        break;
++      }
++    }
++  }
++#endif
++
+   X_INPUT_STATE merged = {};
+   bool any = false;
+   for (DeviceId id : ids) {
+@@ -314,6 +354,12 @@
+       continue;
+     }
+     active_devices_.Observe(user_index, id, state.gamepad);
++#if REX_PLATFORM_SWITCH
++    if (motion_driver == driver && (motion_device == DeviceId::kInvalid ||
++                                   active_devices_.Active(user_index) == id)) {
++      motion_device = id;
++    }
++#endif
+     if (!any) {
+       merged = state;
+       any = true;
+@@ -323,12 +369,16 @@
+   }
+ 
+ #if REX_PLATFORM_SWITCH
+-  if (GuitarAltEnabled(user_index)) {
++  const int16_t physical_ry = motion_driver
++      ? motion_driver->ReadGuitarMotion(motion_device) : kGuitarAltRestRy;
++  if (guitar) {
+     if (any) {
+       const int16_t carrier = merged.gamepad.thumb_ry;
+       merged = GuitarAltState(merged);
+-      if (REXCVAR_GET(input_guitar_motion_synthetic)) {
++      if (motion == GuitarMotionMode::kSynthetic) {
+         merged.gamepad.thumb_ry = SyntheticGuitarRy(carrier, out_state != nullptr);
++      } else if (motion == GuitarMotionMode::kPhysical) {
++        merged.gamepad.thumb_ry = physical_ry;
+       }
+     }
+     if (out_state || !any) {
+@@ -432,6 +482,24 @@
+     if (REXCVAR_GET(input_backend) == "switch") {
+       auto switch_driver = std::make_unique<nx::SwitchInputDriver>(nullptr, 0);
+       if (switch_driver->Setup() == X_STATUS_SUCCESS) {
++        const bool guitar = GuitarAltEnabled(0);
++        if (guitar && REXCVAR_GET(input_guitar_motion_synthetic) &&
++            REXCVAR_GET(input_guitar_motion_physical)) {
++          REXLOG_WARN("guitar-motion: both providers requested; tilt disabled");
++        }
++        if (ConfiguredGuitarMotion(guitar) == GuitarMotionMode::kPhysical) {
++          const auto source = REXCVAR_GET(input_guitar_motion_physical_source);
++          using Source = nx::GuitarMotionSource;
++          switch_driver->StartGuitarMotion({
++              source == "handheld" ? Source::kHandheld :
++              source == "player" ? Source::kPlayer : Source::kAuto,
++              REXCVAR_GET(input_guitar_motion_start_deg),
++              REXCVAR_GET(input_guitar_motion_full_deg),
++              REXCVAR_GET(input_guitar_motion_physical_axis) == "y",
++              REXCVAR_GET(input_guitar_motion_physical_invert),
++              REXCVAR_GET(input_guitar_motion_physical_left),
++              REXCVAR_GET(input_guitar_motion_physical_trace)});
++        }
+         input->AddDriver(std::move(switch_driver));
+       }
+     }
+diff --git a/src/input/switch/switch_input_driver.cpp b/src/input/switch/switch_input_driver.cpp
+--- a/src/input/switch/switch_input_driver.cpp
++++ b/src/input/switch/switch_input_driver.cpp
+@@ -7,11 +7,13 @@
+  */
+ 
+ #include <rex/input/switch/switch_input_driver.h>
++#include <rex/input/switch/guitar_motion_sensor.h>
+ 
+ #include <algorithm>
+ #include <array>
+ #include <cstring>
+ #include <string>
++#include <thread>
+ #include <tuple>
+ 
+ #include <rex/chrono/clock.h>
+@@ -216,10 +218,219 @@
+   uint16_t vibration_right = 0;
+ };
+ 
++class SwitchInputDriver::GuitarMotionWorker {
++ public:
++  explicit GuitarMotionWorker(GuitarMotionOptions options)
++      : options_(options), thread_([this] { Run(); }) {}
++
++  ~GuitarMotionWorker() {
++    stop_.store(true);
++    thread_.join();
++  }
++
++  GuitarMotionSource preference() const { return options_.source; }
++
++  // Called with the driver's mutex. A new epoch also covers A -> none -> A
++  // between worker ticks, so a restored selection cannot see stale tilt.
++  int16_t Read(uint64_t device) {
++    if (device != last_device_) {
++      last_device_ = device;
++      ++source_epoch_;
++      requested_.store(device ? (uint64_t(source_epoch_) << 16) | (device & 0xffff) : 0);
++    }
++    const auto source = requested_.load();
++    if (!source) {
++      return kGuitarAltRestRy;
++    }
++    // A single snapshot attempt keeps the calling guest thread wait-free.
++    const auto sequence = publication_sequence_.load();
++    if (sequence & 1) {
++      return kGuitarAltRestRy;
++    }
++    const auto output = publication_.load();
++    const auto timestamp = published_ns_.load();
++    const auto age = Now() - timestamp;
++    if (publication_sequence_.load() != sequence || output >> 16 != source ||
++        age > kGuitarSensorMaxAgeNs) {
++      return kGuitarAltRestRy;
++    }
++    return static_cast<int16_t>(output & 0xffff);
++  }
++
++ private:
++  static uint64_t Now() { return armTicksToNs(armGetSystemTick()); }
++
++  void Publish(uint64_t source, uint64_t timestamp, int16_t ry) {
++    publication_sequence_.fetch_add(1);
++    publication_.store(source << 16 | static_cast<uint16_t>(ry));
++    published_ns_.store(timestamp);
++    publication_sequence_.fetch_add(1);
++  }
++
++  Result Open(uint64_t source, HidSixAxisSensorHandle& handle) const {
++    const auto id = static_cast<HidNpadIdType>((source >> 8) & 0xff);
++    const auto style = static_cast<HidNpadStyleTag>(source & 0xff);
++    const bool pair = style == HidNpadStyleTag_NpadJoyDual;
++    HidSixAxisSensorHandle handles[2]{};
++    const Result result = hidGetSixAxisSensorHandles(handles, pair ? 2 : 1, id, style);
++    if (R_FAILED(result)) {
++      return result;
++    }
++    handle = handles[pair && !options_.left_joycon ? 1 : 0];
++    return hidStartSixAxisSensor(handle);
++  }
++
++  void Run() {
++    const auto range = GuitarMotionRange{options_.start_deg, options_.full_deg};
++    PhysicalGuitarTilt tilt(range, options_.y_axis, options_.invert);
++    uint64_t source = 0, next_open_ns = 0, next_report_ns = 0;
++    uint64_t read_sum = 0, read_max = 0, convert_sum = 0, convert_max = 0;
++    unsigned polls = 0, states = 0, fresh = 0;
++    uint64_t layout = 0, last_advance_ns = 0, last_number = 0;
++    HidSixAxisSensorHandle handle{};
++    bool open = false, have_number = false;
++    while (!stop_.load()) {
++      const uint64_t now = Now();
++      const auto requested = requested_.load();
++      if (source != requested) {
++        if (open) {
++          hidStopSixAxisSensor(handle);
++          open = false;
++        }
++        source = requested;
++        const auto next_layout = source & 0xffff;
++        tilt.Reset(!next_layout || next_layout == layout);
++        if (next_layout) {
++          layout = next_layout;
++        }
++        next_open_ns = now;
++        if (options_.trace) {
++          REXLOG_INFO("guitar-sensor: source={} style=0x{:02X}",
++                       (source >> 8) & 0xff, source & 0xff);
++        }
++      }
++      if (source && !open && now >= next_open_ns) {
++        const auto result = Open(source, handle);
++        open = R_SUCCEEDED(result);
++        have_number = false;
++        last_advance_ns = now;
++        next_open_ns = now + 1'000'000'000;
++        if (options_.trace) {
++          REXLOG_INFO("guitar-sensor: start=0x{:08X} handle=0x{:08X}", result,
++                      handle.type_value);
++        }
++      }
++      if (open) {
++        HidSixAxisSensorState sample{};
++        const auto before_read = Now();
++        const auto count = hidGetSixAxisSensorStates(handle, &sample, 1);
++        const auto before_convert = Now();
++        const bool connected = count && (sample.attributes & HidSixAxisSensorAttribute_IsConnected);
++        const bool advanced = connected && (!have_number || sample.sampling_number != last_number);
++        if (advanced) {
++          have_number = true;
++          last_number = sample.sampling_number;
++          last_advance_ns = before_convert;
++        }
++        if (before_convert - last_advance_ns >= 500'000'000) {
++          hidStopSixAxisSensor(handle);
++          open = false;
++          next_open_ns = before_convert + 500'000'000;
++          tilt.Reset(true);
++          Publish(source, 0, kGuitarAltRestRy);
++          if (options_.trace) {
++            REXLOG_INFO("guitar-sensor: sample stream stopped; reopening with backoff");
++          }
++          continue;
++        }
++        tilt.Update(sample, before_convert);
++        const auto ry = tilt.Ry(before_convert);
++        if (options_.trace) {
++          const auto read = before_convert - before_read;
++          const auto convert = Now() - before_convert;
++          read_sum += read;
++          read_max = std::max(read_max, read);
++          convert_sum += convert;
++          convert_max = std::max(convert_max, convert);
++          ++polls;
++          states += connected;
++          fresh += advanced;
++          if (now >= next_report_ns) {
++            REXLOG_INFO("guitar-sensor: polls={} samples={} fresh={} sequence={} calibrated={} "
++                        "rest_deg={:.2f} relative_deg={:.2f} ry={} "
++                        "read_us={:.2f}/{:.2f} convert_us={:.2f}/{:.2f}",
++                        polls, states, fresh, tilt.sequence(), tilt.calibrated(), tilt.rest_deg(),
++                        tilt.pitch_deg(), ry, read_sum / (1000.0 * polls), read_max / 1000.0,
++                        convert_sum / (1000.0 * polls), convert_max / 1000.0);
++            next_report_ns = now + 1'000'000'000;
++            read_sum = read_max = convert_sum = convert_max = 0;
++            polls = states = fresh = 0;
++          }
++        }
++        Publish(source, tilt.last_sample_ns(), ry);
++      } else {
++        Publish(source, 0, kGuitarAltRestRy);
++      }
++      svcSleepThread(source ? 16'000'000 : 50'000'000);
++    }
++    if (open) {
++      hidStopSixAxisSensor(handle);
++    }
++  }
++
++  GuitarMotionOptions options_;
++  uint64_t last_device_ = 0;
++  uint32_t source_epoch_ = 0;
++  std::atomic<bool> stop_{false};
++  std::atomic<uint64_t> requested_{0};
++  std::atomic<uint64_t> publication_sequence_{0};
++  std::atomic<uint64_t> publication_{0};
++  std::atomic<uint64_t> published_ns_{0};
++  std::thread thread_;
++};
++
++void SwitchInputDriver::StartGuitarMotion(GuitarMotionOptions options) {
++  guitar_motion_ = std::make_unique<GuitarMotionWorker>(options);
++}
++
++int16_t SwitchInputDriver::ReadGuitarMotion(DeviceId id) {
++  if (!guitar_motion_) {
++    return kGuitarAltRestRy;
++  }
++  std::unique_lock lock(mutex_, std::try_to_lock);
++  if (!lock.owns_lock()) {
++    return kGuitarAltRestRy;
++  }
++  uint64_t source = 0;
++  const auto slot_index = static_cast<uint64_t>(id) & 0xff;
++  const auto* slot = slot_index < slots_.size() ? slots_[slot_index].get() : nullptr;
++  if (slot && id != DeviceId::kInvalid && slot->connected && slot->id == id && slot->is_active) {
++    const auto preference = guitar_motion_->preference();
++    auto npad = slot->npad_id;
++    if (preference == GuitarMotionSource::kHandheld ||
++        (preference == GuitarMotionSource::kAuto && padIsHandheld(&slot->pad))) {
++      npad = HidNpadIdType_Handheld;
++    }
++    const auto styles = padIsNpadActive(&slot->pad, npad) ? hidGetNpadStyleSet(npad) : 0;
++    constexpr HidNpadStyleTag supported[] = {
++        HidNpadStyleTag_NpadHandheld, HidNpadStyleTag_NpadFullKey, HidNpadStyleTag_NpadJoyDual,
++        HidNpadStyleTag_NpadJoyLeft, HidNpadStyleTag_NpadJoyRight};
++    for (const auto style : supported) {
++      if (styles & style) {
++        source = (static_cast<uint64_t>(id) >> 32) << 16 |
++                 static_cast<uint64_t>(npad) << 8 | static_cast<uint64_t>(style);
++        break;
++      }
++    }
++  }
++  return guitar_motion_->Read(source);
++}
++
+ SwitchInputDriver::SwitchInputDriver(rex::ui::Window* window, size_t window_z_order)
+     : InputDriver(window, window_z_order) {}
+ 
+ SwitchInputDriver::~SwitchInputDriver() {
++  guitar_motion_.reset();
+   if (!initialized_) {
+     return;
+   }

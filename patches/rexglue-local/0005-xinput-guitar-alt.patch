@@ -1,0 +1,164 @@
+diff --git a/include/rex/input/guitar_alt.h b/include/rex/input/guitar_alt.h
+new file mode 100644
+--- /dev/null
++++ b/include/rex/input/guitar_alt.h
+@@ -0,0 +1,57 @@
++#pragma once
++
++#include <algorithm>
++
++#include <rex/input/input.h>
++
++namespace rex::input {
++
++constexpr uint8_t kGuitarAltSubtype = 0x07;
++constexpr uint16_t kGuitarAltButtons =
++    X_INPUT_GAMEPAD_A | X_INPUT_GAMEPAD_B | X_INPUT_GAMEPAD_Y |
++    X_INPUT_GAMEPAD_X | X_INPUT_GAMEPAD_LEFT_SHOULDER |
++    X_INPUT_GAMEPAD_DPAD_UP | X_INPUT_GAMEPAD_DPAD_DOWN |
++    X_INPUT_GAMEPAD_DPAD_LEFT | X_INPUT_GAMEPAD_DPAD_RIGHT |
++    X_INPUT_GAMEPAD_START | X_INPUT_GAMEPAD_BACK;
++
++constexpr bool UseGuitarAlt(bool enabled, uint32_t user_index) {
++  return enabled && user_index == 0;
++}
++
++inline X_INPUT_CAPABILITIES GuitarAltCapabilities() {
++  X_INPUT_CAPABILITIES caps{};
++  caps.type = XINPUT_DEVTYPE_GAMEPAD;
++  caps.sub_type = kGuitarAltSubtype;
++  caps.gamepad.buttons = kGuitarAltButtons;
++  caps.gamepad.thumb_rx = static_cast<int16_t>(0xFFFFu);
++  return caps;
++}
++
++inline int16_t GuitarAltWhammy(int16_t right_x) {
++  // GH3 reduces RX to a byte, centers it at 128 and removes 50 units
++  // of deadzone from each side. The shipped whammy rest is -0.76.
++  constexpr int kRest = -59;  // -59 / 77 is just below the default rest.
++  constexpr int kFull = 77;
++  constexpr int kGuestDeadzone = 50;
++  const int axis = std::max(0, static_cast<int>(right_x));
++  int centered = kRest + axis * (kFull - kRest) / 32767;
++  if (centered < 0) {
++    centered -= kGuestDeadzone;
++  } else if (centered > 0) {
++    centered += kGuestDeadzone;
++  }
++  return static_cast<int16_t>((centered + 128) * 256 - 32767);
++}
++
++inline X_INPUT_STATE GuitarAltState(const X_INPUT_STATE& state) {
++  X_INPUT_STATE guitar{};
++  guitar.packet_number = state.packet_number;
++  guitar.gamepad.buttons = static_cast<uint16_t>(state.gamepad.buttons) & kGuitarAltButtons;
++  guitar.gamepad.thumb_rx = GuitarAltWhammy(state.gamepad.thumb_rx);
++  // Byte 179 gives +1/77 after inverted Y quantization and deadzone. It
++  // exceeds every tilt threshold from the calibration menu (at most zero).
++  guitar.gamepad.thumb_ry = 32767 - 179 * 256;
++  return guitar;
++}
++
++}  // namespace rex::input
+diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
+--- a/src/input/input_system.cpp
++++ b/src/input/input_system.cpp
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cmath>
+ 
+ #include <rex/dbg.h>
+@@ -20,6 +21,7 @@
+ #include <rex/input/mnk/mnk_input_driver.h>
+ #include <rex/input/nop/nop_input_driver.h>
+ #if REX_PLATFORM_SWITCH
++#include <rex/input/guitar_alt.h>
+ #include <rex/input/switch/switch_input_driver.h>
+ #else
+ #include <rex/input/sdl/sdl_input_driver.h>
+@@ -29,6 +31,12 @@
+ #include <rex/logging.h>
+ 
+ #if REX_PLATFORM_SWITCH
++REXCVAR_DEFINE_BOOL(input_guitar_alt, false, "Input",
++                   "Expose an XInput guitar (subtype 0x07) on user 0")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_BOOL(input_guitar_alt_trace, false, "Input",
++                   "Log button and whammy changes returned to the guitar guest")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+ REXCVAR_DEFINE_STRING(input_backend, "switch", "Input", "Input backend: switch")
+     .allowed({"switch"});
+ #else
+@@ -45,6 +53,33 @@
+ // a real pad off guest user 0. SlotAssignment routes them by their synthetic
+ // flag and never reads this value.
+ constexpr uint32_t kSyntheticOrdinal = UINT32_MAX;
++
++#if REX_PLATFORM_SWITCH
++bool GuitarAltEnabled(uint32_t user_index) {
++  return UseGuitarAlt(REXCVAR_GET(input_guitar_alt), user_index);
++}
++
++void TraceGuitarAlt(uint32_t user_index, const X_INPUT_STATE* state) {
++  if (!REXCVAR_GET(input_guitar_alt_trace)) {
++    return;
++  }
++  uint32_t sample = UINT32_MAX;
++  if (state) {
++    const uint32_t rx = static_cast<uint16_t>(state->gamepad.thumb_rx);
++    sample = (rx << 16) | static_cast<uint16_t>(state->gamepad.buttons);
++  }
++  static std::atomic<uint32_t> last_sample{UINT32_MAX};
++  if (last_sample.exchange(sample, std::memory_order_relaxed) != sample) {
++    if (!state) {
++      REXLOG_INFO("guitar-alt: user={} disconnected", user_index);
++    } else {
++      REXLOG_INFO("guitar-alt: user={} buttons=0x{:04X} rx={}", user_index,
++                  static_cast<uint16_t>(state->gamepad.buttons),
++                  static_cast<int16_t>(state->gamepad.thumb_rx));
++    }
++  }
++}
++#endif
+ 
+ }  // namespace
+ 
+@@ -218,7 +253,17 @@
+   if (!driver) {
+     return X_ERROR_DEVICE_NOT_CONNECTED;
+   }
+-  return driver->GetDeviceCapabilities(chosen, flags, out_caps);
++  const X_RESULT result = driver->GetDeviceCapabilities(chosen, flags, out_caps);
++#if REX_PLATFORM_SWITCH
++  if (result == X_ERROR_SUCCESS && GuitarAltEnabled(user_index)) {
++    *out_caps = GuitarAltCapabilities();
++    if (REXCVAR_GET(input_guitar_alt_trace)) {
++      REXLOG_INFO("guitar-alt: user={} capabilities subtype=0x07 mask=0x{:04X}",
++                  user_index, kGuitarAltButtons);
++    }
++  }
++#endif
++  return result;
+ }
+ 
+ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+@@ -251,6 +296,16 @@
+     }
+   }
+ 
++#if REX_PLATFORM_SWITCH
++  if (GuitarAltEnabled(user_index)) {
++    if (any) {
++      merged = GuitarAltState(merged);
++    }
++    if (out_state || !any) {
++      TraceGuitarAlt(user_index, any ? &merged : nullptr);
++    }
++  }
++#endif
+   if (!any) {
+     return X_ERROR_DEVICE_NOT_CONNECTED;
+   }

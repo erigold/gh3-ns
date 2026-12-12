@@ -1,116 +1,138 @@
-<h1 align=center>Guitar Hero III: Legends of Rock — Nintendo Switch port (gh3-nx)</h1>
+<h1 align="center">Guitar Hero III: Legends of Rock — Nintendo Switch port</h1>
 
-An unofficial native Nintendo Switch port of the Xbox 360 version of **Guitar Hero III: Legends of Rock** (2007).
+This is an unofficial port of the Xbox 360 version of **Guitar Hero III: Legends of Rock** (2007). The port runs the original game's logic by statically recompiling its PowerPC executable to C++ with [ReXGlue](https://github.com/rexglue/rexglue-sdk) and building it for ARM64. The native Vulkan renderer runs on Mesa/NVK on Switch and on MoltenVK on Apple Silicon macOS. The Switch work here targets playable Quickplay at 720p.
 
-It's not an emulator. The PowerPC code of the game's `default.xex` is statically recompiled to C++ with
-[ReXGlue](https://github.com/rexglue/rexglue-sdk) and compiled for the Switch (ARM64), and the game is drawn by a
-native Vulkan renderer running on NVK (Mesa), adapted from [project8-sw](https://github.com/R-drg/project8-sw)
-(same Neversoft engine). The same code also runs on macOS (Apple Silicon) through MoltenVK, which is where every
-change is tested first.
+This repository is a fork of [Guillerme Manhaes's original gh3-nx port](https://github.com/guillermedev75/gh3-nx).
 
 > [!IMPORTANT]
-> **No game files are in this repository, and none may be added.** You need your own Xbox 360 disc of the game.
-> The C++ generated from the game's executable (`generated/`), the extracted disc (`extracted/`) and anything built
-> from them stay on your machine. The Switch package you build is for **personal use only** — never publish it.
+> Use your own Xbox 360 disc and a supported dump. The original executable, game data, generated C++, compiled guest-code objects, and NRO remain on your machine. The SD package is for personal use.
 
-## Status
+## Current status
 
-| Milestone | State |
-|---|---|
-| **A — macOS, emulated GPU** | ✅ boots, plays full songs with correct audio (~5 FPS) |
-| **C — Switch + native renderer** | ✅ boots in title takeover, plays full songs, HUD and 3D stage correct |
-| **D — Performance** | 🔄 in progress: ~45 FPS at stock clocks on Switch, 60 is the goal |
+- The validated public-source Switch build boots in Switch Application Mode and passes a **4-game global PERF PASS** at 720p handheld (`29.952` new frames/s aggregate, `p99` 33.63–33.69 ms, zero gaps >= 100 ms, Backyard Bash validated with 100% Full Combo), with stage, HUD, controls, audio, and A/V sync verified on physical hardware.
+- First-run cold-cache gameplay (0 KiB initial cache) completes a full song in Backyard Bash with the highway and notes visible from the start, zero SD I/O stalls on the render ring thread, and all three cache layers (`0x107` pipeline manifest, NVK driver cache, and optimized SPIR-V modules) persisted automatically for subsequent launches.
+- The native renderer and the emulated Xenos backend are available on macOS. Use windowed mode for host tests. Resizing can stall the MoltenVK drawable.
+- The Switch performance configuration skips the shadow-map and bloom passes. Physical guitar tilt remains unverified. Custom songs are planned.
 
-Measured on 2026-10-17/18:
+## Switch performance checkpoint
 
-| Platform | Renderer | Gameplay |
-|---|---|---|
-| macOS (M1 Pro) | emulated Xenos GPU | ~5 FPS (reported) |
-| macOS (M1 Pro) | **native** | **38–53 swaps/s** (measured from the renderer log) |
-| Switch (Mariko, stock clocks, handheld) | native, full effects | ~34 game FPS (median), frequent >50 ms frames |
-| Switch (Mariko, stock clocks, handheld) | native, **performance mode** (default) | **~45 game FPS** (median), >50 ms frames 46–108 → 8 per 10 s |
+The [December 12, 2026 PERF PASS checkpoint](docs/sessions/2026-12-12-switch-perf-pass.md) was measured on a physical Nintendo Switch OLED (Mariko) in handheld mode at **1280 × 720** internal scene and display output, with verified sys-clk clocks of **1785 MHz CPU, 614.4 MHz GPU, and 1600 MHz RAM**, NVK unified queue, a two-vblank handheld frame cap (`30 FPS` nominal), texture sign specialization enabled (`0x107` cache), the Switch achievement-toast repaint fix (`0011`), non-blocking log/cache writers (`0012` + `CacheWriterThread`), and guest job waits with `--gh3_recovery_vblank_step=2`.
 
-On the Switch the game is **GPU-bound**. The default `gh3.toml` turns on a performance mode that skips the shadow-map
-and bloom passes (`gh3_native_skip_shadows`, `gh3_native_skip_bloom`); this also removes the over-bright look the
-native renderer had. Set both to `false` to get the effects back. Next steps (3D at a lower resolution than the
-HUD, overlapped present) are in [`docs/porting-playbook.md`](docs/porting-playbook.md) §8.
+| Measurement (December 12, 2026 integrated candidate) | Result |
+| --- | --- |
+| Four complete Quickplay games (`814.6 s` active gameplay) | **29.952 new frames/s** (`24,399 / 24,437` swaps, `1.56 / 1k` misses) |
+| Frametimes across all 4 games | **33.33 ms p50**, **33.54–33.56 ms p95**, **33.63–33.69 ms p99** |
+| Tail latency and worst 1-second window | **0 gaps >= 100 ms** (`max 66.87 ms`), worst 1 s **27–29 FPS** |
+| Backyard Bash validation (*Slow Ride* / Easy) | **29.875 new frames/s**, **100% Full Combo** (`287/287`, 5★), `p99 33.69 ms` |
+| Present fence wait (including after achievements) | **0.0 ms / 10 s** (0 waits across all runs) |
+| First run with empty cache (0 KiB, Backyard Bash *Slow Ride*) | **29.175 new frames/s**, **287/287 notes completed** (highway visible from start, 0 SD stalls, 3 `0x107` cache layers saved) |
+| Thermals (60 °C safety ceiling preserved) | **45.4–46.2 °C** maximum SoC temperature (`44.9–45.5 °C` board) |
+| Audio & PCM sync | **48,323 PCM packets** (4 warm games) + **16,202** (cold), **0 invalid**, **0 logged audio errors** |
 
-Known issues: resizing the macOS window turns it black (MoltenVK drawable stall).
+FPS counts newly accepted frontbuffers after PM4 submit. Compared against the earlier [December 8, 2026 checkpoint](docs/sessions/2026-12-08-switch-30fps.md) (`29.85 new frames/s`, `5.16 / 1k` misses, `23 FPS` worst second, and unexplained post-achievement `66.6 ms` p99 regressions), the integrated public-source build resolves both the achievement-toast Vulkan queue contention and residual `step(2,2)` vblank overshoots while making cold-cache startup playable end to end.
 
-## How it was built — in one day, with an agent harness
+Clean-checkout verification on the public source tree passes `tools/setup_sdk.sh --check` (`16` `project8-sw` patches + `12` local patches on ReXGlue `f5337cd`), passes **331 host `pytest` cases** (zero new failures; only the pre-existing `test_codigo_gerado_sem_chamada_via_wrapper` check on stock codegen remains), and builds a validated `NRO0` from scratch via Docker.
 
-The whole port (from "nothing" to a Switch NRO) was driven by an autonomous agent harness: short `claude -p`
-sessions, one per task, each gated by a **binary acceptance command** that the script — not the model — judges
-(test suite, boot test counting presented frames, frame captures compared against the emulated renderer, skipped-draw
-counters). Everything learned along the way is in [`docs/porting-playbook.md`](docs/porting-playbook.md), written to
-make the next 360 → Switch port faster. Highlights:
+The [porting playbook](docs/porting-playbook.md) preserves the original author's October 2026 measurements and methods alongside the December 2026 Switch findings.
 
-- **Rebuild loop 6 min → 7.5 s** by splitting ReXGlue's 60k-call registration function (`tools/split_register.py`).
-- **Missing indirect-call targets found statically** (`tools/find_missing_funcs.py`: decrypted image dump + code
-  gaps referenced by pointers), validated against the ones found by crashing.
-- **Black screen on macOS** traced to MoltenVK's immediate present mode stalling in `CAMetalLayer nextDrawable`.
-- **Native renderer without geometry shaders** (Metal has none): rect/quad/point lists expanded in the vertex
-  shader — skipped draws ~60k/10 s → 0.
-- **White 3D stage** fixed: the game draws its 4× MSAA stage into EDRAM that it then reuses as a 1× target of twice
-  the pitch; the native renderer now draws the samples into that shared target.
-- **Scripted input + frame capture** reach gameplay unattended and compare native vs emulated frames.
-- **Switch profiling over FTP**: the SDK profiler plus symbolized stack samples showed the threads mostly *waiting*
-  on the GPU, not computing — so PGO and codegen tweaks gave nothing measurable, while cutting two GPU passes gave
-  +32% FPS.
+## Build from source
 
-## Building
-
-Requirements: macOS on Apple Silicon (or Linux for the Switch parts), CMake ≥ 3.25, Ninja, Python 3, Docker
-(Switch toolchain), and your own copy of the game, extracted to `extracted/` (`default.xex` + `DATA/`).
+You need an Apple Silicon Mac for the documented host build and code generation, CMake 3.25 or newer, Ninja, Python 3, Clang, Git, Docker for the amd64 Switch toolchain, and a supported Xbox 360 dump. The container provides devkitA64, libnx, Switch portlibs, and shader tools. Put your original `default.xex` and `DATA/` in `extracted/`. The list of supported executables is in [src/supported_dumps.h](src/supported_dumps.h).
 
 ```bash
-python3 -m venv .venv && .venv/bin/pip install pytest
-tools/setup_sdk.sh             # ReXGlue v0.10.0 (f5337cd) + project8-sw's 16 patches → sdk/
-tools/build_host_sdk.sh        # SDK + codegen + macOS build → out/build/mac-arm64-p8sdk
+python3 -m venv .venv
+.venv/bin/python -m pip install pytest
+tools/setup_sdk.sh
+tools/build_host_sdk.sh
 .venv/bin/python -m pytest -q tests
-python3 tools/boot_test.py --frames 300 --timeout 180
-./run-gh3.command --gh3_renderer=native   # play on macOS (1–5 frets, arrows strum, Enter = Start)
+GH3_BUILD_DIR=out/build/mac-arm64-p8sdk python3 tools/boot_test.py --frames 300 --timeout 180
+GH3_BUILD_DIR=out/build/mac-arm64-p8sdk ./run-gh3.command --gh3_renderer=native
 ```
 
-Switch NRO (details and timings in the playbook §1):
+`tools/setup_sdk.sh` applies the pinned `project8-sw` series and the local patch series (`patches/rexglue-local/series`) to ReXGlue v0.10.0 (`f5337cd`). `tools/build_host_sdk.sh` generates the C++ from your executable.
 
 ```bash
 docker build --platform linux/amd64 -t gh3-switch-clang docker/switch
-tools/build_mesa.sh                       # NVK driver → out/driver-sdk
-python3 tools/make_icon.py                # optional: icon from your own game's main menu → out/switch/icon.jpg
-docker run --rm --platform linux/amd64 -e GH3_GIT_SHA=$(git rev-parse --short=7 HEAD) -v "$PWD":/project -w /project gh3-switch-clang sh -c \
-  'cmake -S . -B build/switch -G Ninja -DCMAKE_BUILD_TYPE=Release -DGH3_SWITCH=ON \
-     -DCMAKE_TOOLCHAIN_FILE=/project/cmake/switch-rexglue-gcc.cmake -DREXSDK_DIR=/project/sdk \
-     -DREXGLUE_SWITCH_NVK_SDK=/project/out/driver-sdk && cmake --build build/switch -j 6'
-tools/make_sd_package.sh --nro build/switch/gh3.nro   # → out/sd/switch/gh3-nx/
+tools/build_mesa.sh
+docker run --rm --platform linux/amd64 \
+  -e GH3_GIT_SHA=$(git rev-parse --short=7 HEAD) -v "$PWD:/project" -w /project \
+  gh3-switch-clang sh -ec '
+    cmake -S . -B build/switch -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DGH3_SWITCH=ON -DGH3_SWITCH_JOB_WAITS=ON \
+      -DCMAKE_TOOLCHAIN_FILE=/project/cmake/switch-rexglue-gcc.cmake \
+      -DREXSDK_DIR=/project/sdk -DREXGLUE_SWITCH_NVK_SDK=/project/out/driver-sdk
+    cmake --build build/switch --target gh3 -j 6
+  '
+python3 tools/check_nro.py build/switch/gh3.nro
+tools/make_sd_package.sh --nro build/switch/gh3.nro
 ```
 
-## Installing on the Switch
+For the validated 30 FPS handheld Switch profile, pair the `-DGH3_SWITCH_JOB_WAITS=ON` build with:
+
+```toml
+gh3_frame_vblanks_handheld = 2
+gpu_specialize_texture_signs = true
+gh3_native_pipeline_prewarm_incremental = false
+gh3_recovery_worker_wait = true
+gh3_recovery_wake_one = true
+gh3_recovery_vblank_step = 2
+gh3_mixer_pcm_credits = true
+log_flush_level = "warn"
+log_flush_interval = 8
+```
+
+The repo's generic icon is sufficient for packaging. You can generate a local icon from your own dump with `python3 tools/make_icon.py`. Docker's devkitA64 image tag and package repositories can change. Keep the toolchain image ID and input hashes with any measurements you want to reproduce byte for byte.
+
+## Install on Switch
+
+Add your original game files to the local package, then copy the `gh3-nx` directory to `sdmc:/switch/`.
+
+```bash
+mkdir -p out/sd/switch/gh3-nx/game
+cp -R extracted/default.xex extracted/DATA out/sd/switch/gh3-nx/game/
+```
 
 ```text
 sdmc:/switch/gh3-nx/
-  gh3-nx.nro        (from out/sd)
-  gh3.toml          (settings)
+  gh3-nx.nro
+  gh3.toml
   LICENSES.txt
-  game/             (your extracted disc: default.xex, DATA/)
+  game/
+    default.xex
+    DATA/
 ```
 
-Launch in **title takeover**: hold **R** while starting any installed game, then open the NRO from the Homebrew
-Menu. Applet mode (Album) is not supported. At start-up the game checks the SHA-256 of `game/default.xex`; other
-releases are refused, because the code in the NRO was compiled from that exact executable.
+Start Homebrew Menu in **Application Mode** by holding **R** while launching an installed title. Then launch `gh3-nx.nro`. Album runs in Applet Mode and lacks the resources this port needs. The startup check confirms the SHA-256 of `game/default.xex` against the executable used for code generation.
+
+### Controls
+
+- macOS keyboard uses **1–5** for frets, **Up/Down** to strum, and **Enter** for Start when launched with `run-gh3.command`.
+- The public Switch build uses the ReXGlue controller mapping and the original game's gamepad layout.
+- The validated checkpoint's alternate guitar mapping used **A/B/Y/X/L** for the five frets, **Up/Down** on the D-pad to strum, **Plus** for Start, and **Minus** for Star Power.
+
+## How the original port was built
+
+The initial port used an agent harness driven by short `claude -p` sessions gated by executable acceptance commands. The harness covered boot, frame captures, renderer parity, and skipped draws. The [porting playbook](docs/porting-playbook.md) records reusable findings.
+
+- Splitting ReXGlue's roughly 60,000-call registration function reduced the registration rebuild from minutes to seconds.
+- Static lookup of indirect-call targets was checked against runtime failures.
+- The macOS windowed launch avoids a MoltenVK drawable stall observed with fullscreen immediate present.
+- The native renderer expands rect, quad, and point lists on Metal, where geometry shaders are unavailable.
+- The native renderer handles the original game's reuse of multisampled EDRAM for the stage.
+- Scripted input and profiling over FTP provided repeatable gameplay and timing evidence.
 
 ## Credits
 
-- [ReXGlue](https://github.com/rexglue/rexglue-sdk) — the Xbox 360 static recompiler and runtime.
-- [project8-sw](https://github.com/R-drg/project8-sw) by R-drg — SDK patch series, Switch toolchain, native renderer,
-  dump gate, scripted input and parity capture (GPL-3.0).
-- [nfsmw-nx](https://github.com/StevensND/nfsmw-nx) by StevensND — the design of the native renderer and the
-  optimization ladder this port follows (GPL-3.0).
-- [mesa-switch](https://github.com/danfromtico/mesa-switch) — NVK on Horizon.
+**Original port and renderer.** Guillerme Manhaes and contributors to [gh3-nx](https://github.com/guillermedev75/gh3-nx), [ReXGlue](https://github.com/rexglue/rexglue-sdk) and its [Xenia](https://github.com/xenia-project/xenia) lineage, [project8-sw](https://github.com/R-drg/project8-sw) by R-drg, [nfsmw-nx](https://github.com/StevensND/nfsmw-nx) by StevensND, and [mesa-switch](https://github.com/danfromtico/mesa-switch) for NVK on Horizon. See [NOTICE](NOTICE) for copied code and its licenses.
 
-See [`NOTICE`](NOTICE) for every file taken from those projects and what was changed.
+**Build and runtime.** [devkitPro](https://devkitpro.org/), [devkitA64](https://github.com/devkitPro/buildscripts), and [libnx](https://github.com/switchbrew/libnx) provide the Switch toolchain and runtime support. The graphics stack uses [Vulkan](https://www.khronos.org/vulkan/), [glslang](https://github.com/KhronosGroup/glslang), and [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools). The macOS path uses [MoltenVK](https://github.com/KhronosGroup/MoltenVK) and [SDL](https://github.com/libsdl-org/SDL). ReXGlue uses its pinned [FFmpeg dependency](https://github.com/wmarti/FFmpeg) for audio decoding.
+
+**Development and validation.** [Ghidra](https://ghidra-sre.org/) and REA were used for local binary analysis. [sys-clk](https://github.com/retronx-team/sys-clk), [nxlink](https://github.com/switchbrew/switch-tools), and a T16C build of [sys-botbase](https://github.com/olliz0r/sys-botbase) supported clock validation, NRO transfer, and repeatable input. [Claude Code](https://www.anthropic.com/claude-code) assisted the original port. [OpenAI Codex](https://openai.com/codex/) assisted checkpoint reconstruction, hardware validation, and consolidation.
+
+## Roadmap
+
+The next functional milestone is loading and completing one external song using the original GH3 engine while preserving the stock catalog and the Switch regression baseline. [Onyx](https://github.com/mtolly/onyx) is a technical reference for MidQB charts, metadata, PAK/QB containers, and FSB audio. A web converter would follow that proof in the game.
 
 ## License
 
-GPL-3.0 (see [`LICENSE`](LICENSE)). Guitar Hero III and related marks belong to their owners, who have no
-relation to this project.
+The port is licensed under GPL-3.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE). Guitar Hero III and related marks belong to their respective owners, who have no affiliation with this project.

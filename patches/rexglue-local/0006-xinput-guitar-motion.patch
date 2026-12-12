@@ -1,0 +1,127 @@
+diff --git a/include/rex/input/guitar_alt.h b/include/rex/input/guitar_alt.h
+--- a/include/rex/input/guitar_alt.h
++++ b/include/rex/input/guitar_alt.h
+@@ -7,6 +7,7 @@
+ namespace rex::input {
+ 
+ constexpr uint8_t kGuitarAltSubtype = 0x07;
++constexpr int16_t kGuitarAltRestRy = 32767 - 179 * 256;
+ constexpr uint16_t kGuitarAltButtons =
+     X_INPUT_GAMEPAD_A | X_INPUT_GAMEPAD_B | X_INPUT_GAMEPAD_Y |
+     X_INPUT_GAMEPAD_X | X_INPUT_GAMEPAD_LEFT_SHOULDER |
+@@ -50,7 +51,7 @@
+   guitar.gamepad.thumb_rx = GuitarAltWhammy(state.gamepad.thumb_rx);
+   // Byte 179 gives +1/77 after inverted Y quantization and deadzone. It
+   // exceeds every tilt threshold from the calibration menu (at most zero).
+-  guitar.gamepad.thumb_ry = 32767 - 179 * 256;
++  guitar.gamepad.thumb_ry = kGuitarAltRestRy;
+   return guitar;
+ }
+ 
+diff --git a/include/rex/input/guitar_motion.h b/include/rex/input/guitar_motion.h
+new file mode 100644
+--- /dev/null
++++ b/include/rex/input/guitar_motion.h
+@@ -0,0 +1,40 @@
++#pragma once
++
++#include <cmath>
++#include <switch/services/hid.h>
++
++#include <rex/input/guitar_alt.h>
++
++namespace rex::input {
++
++struct GuitarMotionRange {
++  double start_deg;
++  double full_deg;
++};
++
++// Fixture: the carrier spans -90 to +90 degrees on X, relative to test rest.
++// In this synthetic sample angle.x stores turns. No Horizon sensor is opened.
++inline HidSixAxisSensorState GuitarSyntheticSixAxis(int16_t carrier) {
++  const float rail = carrier < 0 ? 32768.0f : 32767.0f;
++  HidSixAxisSensorState sample{};
++  sample.angle.x = 0.25f * static_cast<float>(carrier) / rail;
++  sample.attributes = HidSixAxisSensorAttribute_IsConnected;
++  return sample;
++}
++
++inline int16_t GuitarRyFromSyntheticSixAxis(const HidSixAxisSensorState& sample,
++                                            GuitarMotionRange range) {
++  const double pitch_deg = static_cast<double>(sample.angle.x) * 360.0;
++  if (!(sample.attributes & HidSixAxisSensorAttribute_IsConnected) ||
++      !std::isfinite(pitch_deg) || !(range.full_deg > range.start_deg)) {
++    return kGuitarAltRestRy;
++  }
++
++  const double travel = std::clamp((pitch_deg - range.start_deg) /
++                                   (range.full_deg - range.start_deg),
++                                   0.0, 1.0);
++  return static_cast<int16_t>(std::lround(kGuitarAltRestRy +
++                                         travel * (32767 - kGuitarAltRestRy)));
++}
++
++}  // namespace rex::input
+diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
+--- a/src/input/input_system.cpp
++++ b/src/input/input_system.cpp
+@@ -22,6 +22,7 @@
+ #include <rex/input/nop/nop_input_driver.h>
+ #if REX_PLATFORM_SWITCH
+ #include <rex/input/guitar_alt.h>
++#include <rex/input/guitar_motion.h>
+ #include <rex/input/switch/switch_input_driver.h>
+ #else
+ #include <rex/input/sdl/sdl_input_driver.h>
+@@ -37,6 +38,17 @@
+ REXCVAR_DEFINE_BOOL(input_guitar_alt_trace, false, "Input",
+                    "Log button and whammy changes returned to the guitar guest")
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_BOOL(input_guitar_motion_synthetic, false, "Input",
++                   "Use right-stick Y as a synthetic SixAxis pose for guitar tests")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_DOUBLE(input_guitar_motion_start_deg, 10.0, "Input",
++                     "Fixture pitch at the beginning of synthetic RY travel")
++    .range(0.0, 90.0)
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_DOUBLE(input_guitar_motion_full_deg, 55.0, "Input",
++                     "Fixture pitch at full synthetic RY travel")
++    .range(0.0, 90.0)
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+ REXCVAR_DEFINE_STRING(input_backend, "switch", "Input", "Input backend: switch")
+     .allowed({"switch"});
+ #else
+@@ -57,6 +69,20 @@
+ #if REX_PLATFORM_SWITCH
+ bool GuitarAltEnabled(uint32_t user_index) {
+   return UseGuitarAlt(REXCVAR_GET(input_guitar_alt), user_index);
++}
++
++int16_t SyntheticGuitarRy(int16_t carrier, bool trace) {
++  const auto sample = GuitarSyntheticSixAxis(carrier);
++  const int16_t ry = GuitarRyFromSyntheticSixAxis(sample, {
++      REXCVAR_GET(input_guitar_motion_start_deg), REXCVAR_GET(input_guitar_motion_full_deg)});
++  if (trace && REXCVAR_GET(input_guitar_alt_trace)) {
++    static std::atomic<int32_t> last_carrier{INT32_MIN};
++    if (last_carrier.exchange(carrier, std::memory_order_relaxed) != carrier) {
++      REXLOG_INFO("guitar-motion: carrier={} pitch_deg={:.3f} ry={}",
++                  carrier, static_cast<double>(sample.angle.x) * 360.0, ry);
++    }
++  }
++  return ry;
+ }
+ 
+ void TraceGuitarAlt(uint32_t user_index, const X_INPUT_STATE* state) {
+@@ -299,7 +325,11 @@
+ #if REX_PLATFORM_SWITCH
+   if (GuitarAltEnabled(user_index)) {
+     if (any) {
++      const int16_t carrier = merged.gamepad.thumb_ry;
+       merged = GuitarAltState(merged);
++      if (REXCVAR_GET(input_guitar_motion_synthetic)) {
++        merged.gamepad.thumb_ry = SyntheticGuitarRy(carrier, out_state != nullptr);
++      }
+     }
+     if (out_state || !any) {
+       TraceGuitarAlt(user_index, any ? &merged : nullptr);

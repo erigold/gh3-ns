@@ -1,13 +1,33 @@
-# Passagem do harness — gh3-marco-c (2026-10-18)
+# Checkpoint do Switch — 30 FPS nominais
+
+A referência validada é o NRO privado `056886056cf2…`, com o TOML e o
+perfil de clocks registrados no [relatório do checkpoint](../../docs/sessions/2026-12-08-switch-30fps.md).
+A validação em Switch OLED cobre partidas completas, áudio e teste sustentado
+a 720p. Duas repetições do mesmo NRO completaram Slow Ride e apresentaram um
+p99 mais alto que o histórico. A causa segue pendente.
+
+O fork preserva a correção do relógio Xenon e a série de patches do upstream.
+A receita padrão está no [README](../../README.md). O pacote de referência
+depende dos arquivos originais do próprio usuário e de insumos privados de
+build. A documentação registra a procedência do binário e o escopo da
+validação por SHA. A compilação do clone público passou e o NRO executou
+um recorte de Prática a 720p no Switch. A aceitação em Quickplay com a régua
+do checkpoint segue pendente para esse build.
+
+O próximo objetivo funcional é tocar uma música externa no motor original
+sem substituir o catálogo e comparando com a referência de desempenho.
+Os registros seguintes referem-se à sessão histórica do harness.
+
+## Passagem do harness — gh3-marco-c (2026-10-18)
 
 Para quem continua a fila sem o runner do Claude (ex.: OpenCode + DeepSeek). Leia junto: `AGENTS.md`,
 `docs/porting-playbook.md` (§7 e **§8**), `.harness/gh3-marco-c/PLAN.md` e `PROGRESS.md`.
 
 ## Estado agora
 
-- Worktree `~/gh3-nx-wt/marco-c`, branch `harness/gh3-marco-c`. `main` (em `~/gh3-nx`) e o GitHub
+- Branch `harness/gh3-marco-c`. Na época, `main` e o GitHub
   (github.com/guillermedev75/gh3-nx, público) estão no mesmo commit que a branch, incluindo o wip do T16.
-  Publicar: `git -C ~/gh3-nx merge --ff-only harness/gh3-marco-c && git -C ~/gh3-nx push origin main`.
+  Essa sessão permanece registrada no histórico compartilhado do projeto original.
 - Suíte: `.venv/bin/python -m pytest -q tests` → 162 passed.
 - Runner do Claude **parado** (cota). Ninguém mais está mexendo na worktree.
 - **No Switch o jogo é limitado pela GPU** (playbook §8). Modo desempenho (sem sombra e bloom) ligado no
@@ -68,7 +88,7 @@ cp build/switch/gh3 out/elf/gh3-$(shasum build/switch/gh3.nro | cut -c1-12).elf 
 tools/make_sd_package.sh --nro build/switch/gh3.nro
 ```
 
-Medir no Switch (com o humano): FTP do DBI em `ftp://192.168.3.105:5000/switch/gh3-nx/`. Logs em `logs/gh3_NNN.log`
+Medir no Switch (com o humano): FTP do DBI em `ftp://<switch-ip>:5000/switch/gh3-nx/`, usando o IP atual do console. Logs em `logs/gh3_NNN.log`
 (linhas `[native] per frame: renderer CPU … GPU …` e `GPU by pass`) e `logs/rex/rex_perfil.log` (FPS a cada 10 s,
 `fences esperadas`). Comparar sempre a **mesma música e o mesmo trecho**, pela mediana.
 
@@ -84,8 +104,8 @@ Medir no Switch (com o humano): FTP do DBI em `ftp://192.168.3.105:5000/switch/g
 ## Para retomar com o runner do Claude (quando houver cota)
 
 ```bash
-cd ~/gh3-nx-wt/marco-c && git status --short   # tem que estar limpo
-caffeinate -i ~/.claude/skills/harness/scripts/harness-loop.sh .harness/gh3-marco-c >> out/harness-loop.out 2>&1 &
+cd "$GH3_CHECKOUT" && git status --short   # tem que estar limpo
+caffeinate -i "$HARNESS_LOOP" .harness/gh3-marco-c >> out/harness-loop.out 2>&1 &
 ```
 
 Ele recomeça da primeira tarefa `[ ]` do PLAN.

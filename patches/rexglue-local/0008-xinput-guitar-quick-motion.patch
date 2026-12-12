@@ -1,0 +1,85 @@
+diff --git a/include/rex/input/switch/guitar_motion_sensor.h b/include/rex/input/switch/guitar_motion_sensor.h
+--- a/include/rex/input/switch/guitar_motion_sensor.h
++++ b/include/rex/input/switch/guitar_motion_sensor.h
+@@ -24,9 +24,18 @@
+     const double gravity = NormSquared(a);
+     const double u = y_axis_ ? a.z : a.y;
+     const double v = y_axis_ ? a.x : a.z;
+-    if (!(sample.attributes & HidSixAxisSensorAttribute_IsConnected) ||
+-        !(gravity >= 0.75 * 0.75 && gravity <= 1.25 * 1.25) || u*u + v*v < 0.09) {
++    if (!(sample.attributes & HidSixAxisSensorAttribute_IsConnected)) {
+       ClearPose();
++      return;
++    }
++    if (!(gravity >= 0.75 * 0.75 && gravity <= 1.25 * 1.25) || u*u + v*v < 0.09) {
++      // Rapid movement can spoil one gravity measurement. Suppress its
++      // output immediately and retain the rest reference while data is fresh.
++      if (!calibrated_ || now_ns - latest_ns_ > kGuitarSensorMaxAgeNs) {
++        ClearPose();
++      } else {
++        ClearOutput();
++      }
+       return;
+     }
+     if (have_sequence_ && sample.sampling_number == sequence_) {
+@@ -49,9 +58,19 @@
+     }
+     const double displacement = std::remainder(angle - rest_deg_, 360.0);
+     const double directed = invert_ ? -displacement : displacement;
+-    filtered_deg_ += 0.35 * std::remainder(directed - filtered_deg_, 360.0);
++    if (std::abs(directed) <= range_.start_deg ||
++        (full_excursion_ && std::signbit(directed) != std::signbit(filtered_deg_))) {
++      ClearOutput();
++      return;
++    }
++    filtered_deg_ += 0.55 * std::remainder(directed - filtered_deg_, 360.0);
+     filtered_deg_ = std::remainder(filtered_deg_, 360.0);
+-    ry_ = GuitarRyFromPitchDegrees(filtered_deg_, range_);
++    if (!full_excursion_) {
++      ry_ = GuitarRyFromPitchDegrees(std::abs(filtered_deg_), range_);
++      // Once full travel is observed, keep the output through the return
++      // stroke while the measured pose remains outside the rest dead zone.
++      full_excursion_ = ry_ == 32767;
++    }
+   }
+ 
+   bool calibrated() const { return calibrated_; }
+@@ -68,11 +87,16 @@
+     return double(v.x)*v.x + double(v.y)*v.y + double(v.z)*v.z;
+   }
+ 
++  void ClearOutput() {
++    filtered_deg_ = 0;
++    full_excursion_ = false;
++    ry_ = kGuitarAltRestRy;
++  }
++
+   void ClearPose() {
+     calibrated_ = false;
+     rest_samples_ = 0;
+-    filtered_deg_ = 0;
+-    ry_ = kGuitarAltRestRy;
++    ClearOutput();
+   }
+ 
+   void LearnRest(double angle, double gravity, double gyro, uint64_t now_ns) {
+@@ -113,6 +137,7 @@
+   double rest_sum_deg_ = 0;
+   double rest_deg_ = 0;
+   double filtered_deg_ = 0;
++  bool full_excursion_ = false;
+   int16_t ry_ = kGuitarAltRestRy;
+ };
+ 
+diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
+--- a/src/input/input_system.cpp
++++ b/src/input/input_system.cpp
+@@ -53,7 +53,7 @@
+     .allowed({"x", "y"})
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+ REXCVAR_DEFINE_BOOL(input_guitar_motion_physical_invert, false, "Input",
+-                   "Invert the experimental physical tilt direction")
++                   "Invert the reported physical tilt angle (activation uses either direction)")
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+ REXCVAR_DEFINE_BOOL(input_guitar_motion_physical_left, false, "Input",
+                    "Read the left sensor for a detached Joy-Con pair")

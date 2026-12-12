@@ -24,6 +24,9 @@
 #include "mark_screenshot.h"
 #include "parity_capture.h"
 #include "present_counter.h"
+#ifdef __SWITCH__
+#include "switch_audio_probe.h"
+#endif
 #include "rexglue_script_input.h"
 
 #if GH3_NATIVE_RENDERER
@@ -103,6 +106,9 @@ class Gh3App : public rex::ReXApp {
   // do roteiro pedida em --mark_screenshot (src/mark_screenshot.h), que vira mark_<nome>_<modo>.png.
   void OnPostSetup() override {
     parity_capture_.Start(runtime());
+#ifdef __SWITCH__
+    gh3::audio_probe::Initialize();
+#endif
     // FPS no overlay de debug (F3 no PC, L+R+Cima no Switch). Sem provider a caixa abre vazia: o SDK não
     // conta quadros sozinho (src/frame_stats.h).
     SetGuestFrameStats([this] { return MuestreaFotograma(); });
@@ -127,6 +133,9 @@ class Gh3App : public rex::ReXApp {
   // CreateAchievementNotificationDialog() override;
   void OnShutdown() override {
     rexglue_script_input::SetMarkObserver({});
+#ifdef __SWITCH__
+    gh3::audio_probe::Shutdown();
+#endif
     parity_capture_.Stop();
     gh3::apm::Restore();
   }

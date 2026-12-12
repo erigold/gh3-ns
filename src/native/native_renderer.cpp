@@ -12,6 +12,11 @@
 // everything about EDRAM, fragment shader interlock and tessellation is gone.
 
 #include "native_renderer.h"
+#include "native_texture_sign_key.h"
+
+#if defined(__SWITCH__)
+#include <switch/arm/counter.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -63,6 +68,7 @@ extern "C" {
 #include "native_texture_log.h"
 #include "native_geometry_shaders.h"
 #include "native_swap_log.h"
+#include "swap_capture.h"
 #include "native_edram_samples.h"
 #include "native_invisible.h"
 #include "native_scene_scale.h"
@@ -146,6 +152,22 @@ REXCVAR_DEFINE_BOOL(gh3_native_alias_cap, true, "GH3",
 REXCVAR_DEFINE_BOOL(gh3_native_async_pipelines, true, "GH3",
                     "Native renderer: compile new pipelines on a worker thread and skip the "
                     "draws that need them until they are ready, instead of stalling the frame");
+#if defined(__SWITCH__)
+REXCVAR_DEFINE_STRING(gh3_swap_capture_path, "", "GH3",
+                      "Captura binária de swaps para exportar após gameplay");
+
+namespace {
+std::atomic<bool> gh3_swap_export_requested{false};
+}
+
+extern "C" bool Gh3RequestSwapExport() {
+  if (REXCVAR_GET(gh3_swap_capture_path).empty()) return false;
+  gh3_swap_export_requested.store(true, std::memory_order_release);
+  return true;
+}
+
+#endif
+
 REXCVAR_DEFINE_BOOL(gh3_native_swap_log, false, "GH3",
                     "Uma linha \"swap:\" por swap com frontbuffer, formato, clear, resolve, chave "
                     "do render target, alias_seq e espera de fence (F0.2 do plano de 60 FPS)");
@@ -714,8 +736,16 @@ struct Renderer::Impl {
   uint64_t pipelines_at_last_save = 0;
   std::chrono::steady_clock::time_point last_pipeline_time;
   size_t driver_cache_saved_size = 0;
-  std::atomic<bool> driver_cache_writing{false};
-  std::thread driver_cache_writer;
+  // Persistent low-priority background writer for both prewarm manifest and driver pipeline cache:
+  // Swap() only sets flags and notifies (< 5 us), never running Serialize, vkGetPipelineCacheData,
+  // SD writes, or thread::join on the GPU ring thread.
+  std::mutex cache_writer_mutex;
+  std::condition_variable cache_writer_cv;
+  bool cache_writer_stop = false;
+  bool cache_writer_save_prewarm = false;
+  bool cache_writer_save_driver = false;
+  std::atomic<bool> cache_writer_busy{false};
+  std::thread cache_writer_thread;
 
   // Frame time tracking.
   std::chrono::steady_clock::time_point last_swap_time;
@@ -815,6 +845,39 @@ struct Renderer::Impl {
   VkDescriptorPool swap_pool = VK_NULL_HANDLE;
   VkDescriptorSet swap_sets[kSubmissionSlots][3] = {};
   uint32_t gamma_ramp[256] = {};
+#if defined(__SWITCH__)
+  const std::string swap_capture_path = REXCVAR_GET(gh3_swap_capture_path);
+  std::unique_ptr<swap_capture::Capture<65536>> swap_capture_data;
+
+  void CaptureSwap(bool presented, bool updated, bool refreshed, bool reused, uint32_t resolves) {
+    if (swap_capture_path.empty()) return;
+    if (!swap_capture_data) swap_capture_data = std::make_unique<swap_capture::Capture<65536>>();
+    const auto device_ns = [] { return armTicksToNs(armGetSystemTick()); };
+    swap_capture_data->Record(device_ns(), frame, presented, updated, refreshed, reused, resolves);
+    if (!gh3_swap_export_requested.exchange(false, std::memory_order_acquire)) return;
+    const uint64_t before_ns = device_ns();
+    const uint64_t wall_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const uint64_t anchor_ns = before_ns + (device_ns() - before_ns) / 2;
+    const auto records = swap_capture_data->records();
+    const uint64_t header[] = {anchor_ns, wall_ns, records.size(), swap_capture_data->overflowed()};
+    FILE* file = std::fopen(swap_capture_path.c_str(), "wb");
+    if (!file) {
+      REXLOG_ERROR("[native] swap capture: open failed");
+      return;
+    }
+    const bool written = std::fwrite("GH3SWAP1", 1, 8, file) == 8 &&
+        std::fwrite(header, sizeof(header[0]), std::size(header), file) == std::size(header) &&
+        std::fwrite(records.data(), sizeof(records[0]), records.size(), file) == records.size();
+    const int closed = std::fclose(file);
+    if (!written || closed) {
+      REXLOG_ERROR("[native] swap capture: write failed");
+    } else {
+      REXLOG_INFO("[native] swap capture: exported {} records", records.size());
+    }
+  }
+#endif
+
   // F0.2: o que este quadro limpou e resolveu; zerado a cada swap.
   struct SwapFrame {
     bool has_clear_color = false;
@@ -1625,11 +1688,9 @@ struct Renderer::Impl {
   prewarm::Stats prewarm_stats;
   std::filesystem::path prewarm_path;
   size_t prewarm_saved_size = 0;
-  size_t prewarm_saved_count = 0;
+  std::atomic<size_t> prewarm_saved_count{0};
   std::atomic<size_t> prewarm_entry_count{0};
   std::chrono::steady_clock::time_point last_prewarm_save;
-  std::atomic<bool> prewarm_writing{false};
-  std::thread prewarm_writer;
   uint32_t pipelines_at_prewarm = 0;
   // F2.5 incremental: as entradas do arquivo viram fila; a preparação (tradução) roda no thread do
   // anel dentro de um orçamento por quadro e o driver compila no worker de pipelines, com no máximo
@@ -1653,6 +1714,10 @@ struct Renderer::Impl {
   bool PrewarmEntry(prewarm::Entry&& entry, bool async);
   void DrainPrewarm();
   void SavePrewarmManifest();
+  void RequestCacheSave(bool save_prewarm, bool save_driver);
+  void CacheWriterThread();
+  void WritePrewarmManifestSync();
+  void WriteDriverCacheSync();
 
   // --- Render targets ------------------------------------------------------------
 
@@ -2375,13 +2440,6 @@ void Renderer::Impl::Shutdown() {
     record_thread.join();
     record_threaded = false;
   }
-  if (driver_cache_writer.joinable()) {
-    driver_cache_writer.join();
-  }
-  SavePrewarmManifest();
-  if (prewarm_writer.joinable()) {
-    prewarm_writer.join();
-  }
   if (translation_thread.joinable()) {
     {
       std::lock_guard<std::mutex> lock(translation_mutex);
@@ -2399,6 +2457,18 @@ void Renderer::Impl::Shutdown() {
     pipeline_thread.join();
   }
   DrainCompletedPipelines();
+  if (cache_writer_thread.joinable()) {
+    {
+      std::lock_guard<std::mutex> lock(cache_writer_mutex);
+      cache_writer_save_prewarm = true;
+      cache_writer_save_driver = !driver_cache_path.empty() && driver_cache != VK_NULL_HANDLE;
+      cache_writer_stop = true;
+    }
+    cache_writer_cv.notify_all();
+    cache_writer_thread.join();
+  } else {
+    WritePrewarmManifestSync();
+  }
   Submit();
   for (Submission& s : submissions) {
     WaitSubmission(s);
@@ -2506,7 +2576,10 @@ void Renderer::Impl::Shutdown() {
   if (static_pool) dfn().vkDestroyDescriptorPool(vk, static_pool, nullptr);
   if (stream_buffer) dfn().vkDestroyBuffer(vk, stream_buffer, nullptr);
   if (stream_memory) dfn().vkFreeMemory(vk, stream_memory, nullptr);
-  if (driver_cache) dfn().vkDestroyPipelineCache(vk, driver_cache, nullptr);
+  if (driver_cache) {
+    dfn().vkDestroyPipelineCache(vk, driver_cache, nullptr);
+    driver_cache = VK_NULL_HANDLE;
+  }
   if (timestamps) dfn().vkDestroyQueryPool(vk, timestamps, nullptr);
   device = nullptr;
 }
@@ -4677,16 +4750,19 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
                    Renderer::Mix(0x10003, uint32_t(reinterpret_cast<uintptr_t>(active_ps) >> 32)) ^
                    Renderer::Mix(0x10004, (initiator.value & 0xFFFF) | 0x80000000u);
     if (specialize_signs) {
-      // The pipeline depends on the signs of the textures the shaders read.
+      // Each fetch slot affects the pipeline once, regardless of how many
+      // instructions or shader stages reference it.
+      uint32_t sign_slots = 0;
       for (VulkanShader* shader : {active_vs, active_ps}) {
         if (!shader || !shader->is_ucode_analyzed()) continue;
         for (const auto& binding : shader->texture_bindings()) {
-          key ^= Renderer::Mix(
-              0x10010 + binding.fetch_constant,
-              0x100u | rex::graphics::texture_util::SwizzleSigns(
-                           r.GetTextureFetch(binding.fetch_constant)));
+          sign_slots = texture_sign_key::AddSlot(sign_slots, binding.fetch_constant);
         }
       }
+      key ^= texture_sign_key::Hash(
+          sign_slots,
+          [&](uint32_t slot) { return rex::graphics::texture_util::SwizzleSigns(r.GetTextureFetch(slot)); },
+          Renderer::Mix);
     }
     auto found = setup_cache.find(key);
     if (found != setup_cache.end() && found->second.active_vs == active_vs &&
@@ -6006,6 +6082,7 @@ void Renderer::Impl::Swap(rex::ui::Presenter* presenter, uint32_t frontbuffer, u
     REXLOG_INFO("[native] Frontbuffer {:08X} {}x{}, swizzle {:03X}", address, width, height,
                 guest_swizzle);
   }
+  bool accepted = false;
   if (presenter && source_view) {
     width = std::min(width ? width : source_width, source_width);
     height = std::min(height ? height : source_height, source_height);
@@ -6013,7 +6090,7 @@ void Renderer::Impl::Swap(rex::ui::Presenter* presenter, uint32_t frontbuffer, u
     rex::kernel::xboxkrnl::VdQueryVideoMode(&mode);
     uint32_t display_width = std::max(1u, uint32_t(mode.display_width));
     uint32_t display_height = std::max(1u, uint32_t(mode.display_height));
-    presenter->RefreshGuestOutput(
+    accepted = presenter->RefreshGuestOutput(
         width, height, display_width, display_height,
         [&](rex::ui::Presenter::GuestOutputRefreshContext& context) -> bool {
           auto& vulkan_context = static_cast<
@@ -6082,6 +6159,15 @@ void Renderer::Impl::Swap(rex::ui::Presenter* presenter, uint32_t frontbuffer, u
         });
   }
   Submit();
+#if defined(__SWITCH__)
+  if (!swap_capture_path.empty()) {
+    const ResolveDestination* capture_dest = textures.FindResolveDestination(address);
+    const bool capture_fresh =
+        source_view && capture_dest && !capture_dest->depth && capture_dest->last_written_frame == frame;
+    CaptureSwap(presenter != nullptr && source_view != VK_NULL_HANDLE, capture_fresh, accepted,
+                false, swap_frame.resolve_count);
+  }
+#endif
   if (REXCVAR_GET(gh3_native_swap_log)) {
     swap_log::Entry entry;
     entry.frame = frame;
@@ -6115,7 +6201,18 @@ void Renderer::Impl::Swap(rex::ui::Presenter* presenter, uint32_t frontbuffer, u
     }
     entry.fence_wait_ns = frame_fence_wait_ns;
     entry.presented = presenter != nullptr && source_view != VK_NULL_HANDLE;
-    REXLOG_INFO("[native] {}", swap_log::Format(entry));
+    const bool fresh = source_view && dest && !dest->depth && dest->last_written_frame == frame;
+    const auto tick_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+#if defined(__SWITCH__)
+    const uint64_t device_tick_ns = armTicksToNs(armGetSystemTick());
+    REXLOG_INFO("[native] {} fresh:{} accepted:{} tick_ns:{} device_tick_ns:{}",
+                swap_log::Format(entry), unsigned(fresh), unsigned(accepted), tick_ns,
+                device_tick_ns);
+#else
+    REXLOG_INFO("[native] {} fresh:{} accepted:{} tick_ns:{}",
+                swap_log::Format(entry), unsigned(fresh), unsigned(accepted), tick_ns);
+#endif
   }
   // F1.4: a linha "format audit:" resume os alvos criados; loga de novo a cada alvo novo depois do
   // boot/menu (quadro 300 ~ 5 s), para a conta do fim incluir os alvos da gameplay.
@@ -6158,19 +6255,23 @@ void Renderer::Impl::Swap(rex::ui::Presenter* presenter, uint32_t frontbuffer, u
   at_last_swap = stats();
   at_last_swap.textures_uploaded = textures.stats().uploads;
   // Save the driver's pipeline cache once new pipelines stop appearing for a
-  // while, off this thread: the file is tens of megabytes on the SD card.
+  // while, completely off this thread (the persistent cache_writer_thread runs
+  // Serialize, vkGetPipelineCacheData, and SD writes asynchronously).
   if (!driver_cache_path.empty() && stats().pipelines_created != pipelines_at_last_save &&
-      now - last_pipeline_time > std::chrono::seconds(5) && !driver_cache_writing.load()) {
-    SavePrewarmManifest();
-    SaveDriverCache();
+      now - last_pipeline_time > std::chrono::seconds(5) &&
+      !cache_writer_busy.load(std::memory_order_relaxed)) {
+    pipelines_at_last_save = stats().pipelines_created;
+    last_prewarm_save = now;
+    RequestCacheSave(true, true);
   }
-  // F2.5: o jogo compila pipelines durante uma tela inteira e o cache do driver espera a calmaria;
-  // o arquivo de prewarm é pequeno (dezenas de KB) e pode ser gravado a cada 10 s, para uma saída
-  // sem Shutdown (o capture encerra o processo) não perder o que foi compilado.
-  if (!prewarm_path.empty() && !prewarm_writing.load() &&
-      prewarm_entry_count.load(std::memory_order_relaxed) != prewarm_saved_count &&
+  // F2.5: o arquivo de prewarm é pequeno (dezenas de KB) e pode ser gravado a cada 10 s, para uma
+  // saída sem Shutdown não perder o que foi compilado.
+  if (!prewarm_path.empty() && !cache_writer_busy.load(std::memory_order_relaxed) &&
+      prewarm_entry_count.load(std::memory_order_relaxed) !=
+          prewarm_saved_count.load(std::memory_order_relaxed) &&
       now - last_prewarm_save > std::chrono::seconds(10)) {
-    SavePrewarmManifest();
+    last_prewarm_save = now;
+    RequestCacheSave(true, false);
   }
   stats().textures_uploaded = textures.stats().uploads;
   stats().texture_bytes_uploaded = textures.stats().upload_bytes;
@@ -6391,16 +6492,18 @@ bool Renderer::Impl::PrewarmPipelines(uint32_t version) {
   prewarm_frames = 0;
   prewarm_log_tick = 0;
   prewarm_done_logged = false;
+  prewarm_started = std::chrono::steady_clock::now();
   if (!REXCVAR_GET(gh3_native_pipeline_prewarm)) {
+    prewarm_done_logged = true;
     return false;
   }
   std::vector<uint8_t> data = ReadWholeFile(prewarm_path);
   prewarm::Manifest manifest;
   if (data.empty() || !prewarm::Parse(data.data(), data.size(), version, &manifest)) {
+    prewarm_done_logged = true;
     return false;
   }
   prewarm_stats.loaded = uint32_t(manifest.entries.size());
-  prewarm_started = std::chrono::steady_clock::now();
   const bool incremental = REXCVAR_GET(gh3_native_pipeline_prewarm_incremental) &&
                            REXCVAR_GET(gh3_native_async_pipelines) && pipeline_thread.joinable();
   if (incremental) {
@@ -6460,7 +6563,17 @@ void Renderer::Impl::DrainPrewarm() {
   }
 }
 
-void Renderer::Impl::SavePrewarmManifest() {
+void Renderer::Impl::RequestCacheSave(bool save_prewarm, bool save_driver) {
+  if (!cache_writer_thread.joinable()) return;
+  {
+    std::lock_guard<std::mutex> lock(cache_writer_mutex);
+    cache_writer_save_prewarm |= save_prewarm;
+    cache_writer_save_driver |= save_driver;
+  }
+  cache_writer_cv.notify_one();
+}
+
+void Renderer::Impl::WritePrewarmManifestSync() {
   if (prewarm_path.empty() || !prewarm_stats.version) return;
   prewarm::Manifest manifest;
   manifest.version = prewarm_stats.version;
@@ -6476,28 +6589,83 @@ void Renderer::Impl::SavePrewarmManifest() {
   std::vector<uint8_t> bytes = prewarm::Serialize(manifest);
   if (bytes.size() == prewarm_saved_size) return;
   prewarm_saved_size = bytes.size();
-  prewarm_saved_count = manifest.entries.size();
-  last_prewarm_save = std::chrono::steady_clock::now();
-  prewarm_writing = true;
-  std::filesystem::path path = prewarm_path;
-  if (prewarm_writer.joinable()) {
-    prewarm_writer.join();
-  }
-  prewarm_writer = std::thread([this, bytes = std::move(bytes), path]() {
-    auto temporary = path;
-    temporary += ".tmp";
-    if (FILE* file = rex::filesystem::OpenFile(temporary, "wb")) {
-      bool written = fwrite(bytes.data(), bytes.size(), 1, file) == 1;
-      if (fclose(file) != 0) written = false;
-      if (written) {
-        std::error_code error;
-        std::filesystem::remove(path, error);
-        std::filesystem::rename(temporary, path, error);
-      }
+  prewarm_saved_count.store(manifest.entries.size(), std::memory_order_relaxed);
+  auto temporary = prewarm_path;
+  temporary += ".tmp";
+  if (FILE* file = rex::filesystem::OpenFile(temporary, "wb")) {
+    bool written = fwrite(bytes.data(), bytes.size(), 1, file) == 1;
+    if (fclose(file) != 0) written = false;
+    if (written) {
+      std::error_code error;
+      std::filesystem::remove(prewarm_path, error);
+      std::filesystem::rename(temporary, prewarm_path, error);
     }
-    prewarm_writing = false;
-  });
+  }
 }
+
+void Renderer::Impl::WriteDriverCacheSync() {
+  if (driver_cache_path.empty() || driver_cache == VK_NULL_HANDLE) return;
+  size_t size = 0;
+  if (dfn().vkGetPipelineCacheData(vk, driver_cache, &size, nullptr) != VK_SUCCESS ||
+      size < 32 || size == driver_cache_saved_size) {
+    return;
+  }
+  std::vector<uint8_t> data(size);
+  if (dfn().vkGetPipelineCacheData(vk, driver_cache, &size, data.data()) != VK_SUCCESS) {
+    return;
+  }
+  data.resize(size);
+  driver_cache_saved_size = size;
+  auto temporary = driver_cache_path;
+  temporary += ".tmp";
+  if (FILE* file = rex::filesystem::OpenFile(temporary, "wb")) {
+    const uint64_t header[] = {kDriverCacheMagic, uint64_t(cache_version_),
+                               uint64_t(data.size()), XXH3_64bits(data.data(), data.size())};
+    bool written = fwrite(header, sizeof(header), 1, file) == 1 &&
+                   fwrite(data.data(), data.size(), 1, file) == 1;
+    if (fclose(file) != 0) written = false;
+    if (written) {
+      std::error_code error;
+      std::filesystem::remove(driver_cache_path, error);
+      std::filesystem::rename(temporary, driver_cache_path, error);
+    }
+  }
+}
+
+void Renderer::Impl::CacheWriterThread() {
+#if defined(__SWITCH__)
+  svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3D);
+#endif
+  while (true) {
+    bool do_prewarm = false;
+    bool do_driver = false;
+    bool stopping = false;
+    {
+      std::unique_lock<std::mutex> lock(cache_writer_mutex);
+      cache_writer_cv.wait(lock, [this]() {
+        return cache_writer_stop || cache_writer_save_prewarm || cache_writer_save_driver;
+      });
+      do_prewarm = cache_writer_save_prewarm;
+      do_driver = cache_writer_save_driver;
+      cache_writer_save_prewarm = false;
+      cache_writer_save_driver = false;
+      stopping = cache_writer_stop;
+    }
+    cache_writer_busy.store(true, std::memory_order_relaxed);
+    if (do_prewarm) {
+      WritePrewarmManifestSync();
+    }
+    if (do_driver) {
+      WriteDriverCacheSync();
+    }
+    cache_writer_busy.store(false, std::memory_order_relaxed);
+    if (stopping) {
+      break;
+    }
+  }
+}
+
+void Renderer::Impl::SavePrewarmManifest() { RequestCacheSave(true, false); }
 
 void Renderer::InitializeDriverCache(const std::filesystem::path& cache_root,
                                      uint32_t title_id) {
@@ -6515,7 +6683,8 @@ void Renderer::InitializeDriverCache(const std::filesystem::path& cache_root,
   // F2.5: a versão do cache inclui os passes de shader ligados — trocar o spirv-opt ou a
   // simplificação muda o SPIR-V que o driver compila, então o cache antigo não é reaproveitado.
   const uint32_t cache_version = prewarm::CacheVersion(
-      REXCVAR_GET(gh3_native_spirv_opt), REXCVAR_GET(gh3_native_shader_simplify));
+      REXCVAR_GET(gh3_native_spirv_opt), REXCVAR_GET(gh3_native_shader_simplify),
+      REXCVAR_GET(gpu_specialize_texture_signs));
   im.cache_version_ = cache_version;
   im.driver_cache_path = directory / fmt::format("native-{:08X}-{:08X}-{:08X}-{:08X}-{:04X}.cache",
                                                  title_id, properties.vendorID, properties.deviceID,
@@ -6546,6 +6715,15 @@ void Renderer::InitializeDriverCache(const std::filesystem::path& cache_root,
     }
     data.clear();
   }
+  // Stop any previous writer before replacing driver_cache or cache paths.
+  if (im.cache_writer_thread.joinable()) {
+    {
+      std::lock_guard<std::mutex> lock(im.cache_writer_mutex);
+      im.cache_writer_stop = true;
+    }
+    im.cache_writer_cv.notify_all();
+    im.cache_writer_thread.join();
+  }
   // Called before the guest runs, so the ring thread is not using the old one.
   if (im.driver_cache) {
     im.dfn().vkDestroyPipelineCache(im.vk, im.driver_cache, nullptr);
@@ -6564,48 +6742,17 @@ void Renderer::InitializeDriverCache(const std::filesystem::path& cache_root,
     // the cache") só faz sentido quando o prewarm inteiro rodou aqui.
     REXLOG_INFO("[native] {}", stats.Line());
   }
+  if (!im.cache_writer_thread.joinable()) {
+    im.cache_writer_stop = false;
+    im.cache_writer_save_prewarm = false;
+    im.cache_writer_save_driver = false;
+    im.cache_writer_thread = std::thread([&im]() { im.CacheWriterThread(); });
+  }
 }
 
 void Renderer::Impl::SaveDriverCache() {
   pipelines_at_last_save = stats().pipelines_created;
-  size_t size = 0;
-  if (dfn().vkGetPipelineCacheData(vk, driver_cache, &size, nullptr) != VK_SUCCESS ||
-      size < 32 || size == driver_cache_saved_size) {
-    return;
-  }
-  auto data = std::make_shared<std::vector<uint8_t>>(size);
-  if (dfn().vkGetPipelineCacheData(vk, driver_cache, &size, data->data()) != VK_SUCCESS) {
-    return;
-  }
-  data->resize(size);
-  driver_cache_saved_size = size;
-  driver_cache_writing = true;
-  std::filesystem::path path = driver_cache_path;
-  // Joined, never detached: detaching throws on Horizon, which ended the game.
-  if (driver_cache_writer.joinable()) {
-    driver_cache_writer.join();
-  }
-  SavePrewarmManifest();
-  if (prewarm_writer.joinable()) {
-    prewarm_writer.join();
-  }
-  driver_cache_writer = std::thread([this, data, path]() {
-    auto temporary = path;
-    temporary += ".tmp";
-    if (FILE* file = rex::filesystem::OpenFile(temporary, "wb")) {
-      const uint64_t header[] = {kDriverCacheMagic, uint64_t(cache_version_),
-                                 uint64_t(data->size()), XXH3_64bits(data->data(), data->size())};
-      bool written = fwrite(header, sizeof(header), 1, file) == 1 &&
-                     fwrite(data->data(), data->size(), 1, file) == 1;
-      if (fclose(file) != 0) written = false;
-      if (written) {
-        std::error_code error;
-        std::filesystem::remove(path, error);
-        std::filesystem::rename(temporary, path, error);
-      }
-    }
-    driver_cache_writing = false;
-  });
+  RequestCacheSave(true, true);
 }
 
 // --- Renderer ---------------------------------------------------------------------------

@@ -1,0 +1,22 @@
+diff --git a/src/audio/xma_context.cpp b/src/audio/xma_context.cpp
+--- a/src/audio/xma_context.cpp
++++ b/src/audio/xma_context.cpp
+@@ -359,7 +359,17 @@ kPacketInfo XmaContext::GetPacketInfo(uint8_t* packet, uint32_t frame_offset) {
+   }
+ 
+   while (true) {
+-    if (stream.BitsRemaining() < kBitsPerFrameHeader) {
++    const size_t remaining_bits = stream.BitsRemaining();
++    if (remaining_bits < kBitsPerFrameHeader) {
++      // A previous frame with its continuation bit set can be followed by
++      // a header that starts here and finishes in the next packet. Count
++      // that frame so Decode can read the header across both packets.
++      if (remaining_bits != 0 && packet_info.frame_count_ != 0) {
++        if (stream.offset_bits() == frame_offset) {
++          packet_info.current_frame_ = packet_info.frame_count_;
++        }
++        ++packet_info.frame_count_;
++      }
+       break;
+     }
+ 

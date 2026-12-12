@@ -39,10 +39,11 @@ int main(int argc, char** argv) {
   const std::string mode = argv[1];
   const uint32_t version = CacheVersion(true, true);
   if (mode == "version") {
-    std::printf("base=%u opt=%u simplify=%u both=%u none=%u\n", CacheVersion(false, false),
+    std::printf("base=%u opt=%u simplify=%u both=%u none=%u signs=%u\n", CacheVersion(false, false),
                 CacheVersion(true, false), CacheVersion(false, true),
-                CacheVersion(true, true), version);
-    std::printf("file=%s\n", CacheFileName(version).c_str());
+                CacheVersion(true, true), version, CacheVersion(true, true, true));
+    std::printf("file=%s signs_file=%s\n", CacheFileName(version).c_str(),
+                CacheFileName(CacheVersion(true, true, true)).c_str());
     return 0;
   }
   if (mode == "stats") {
@@ -265,3 +266,15 @@ def test_system_reports_pipelines_created_after_the_prewarm():
 
 def test_incremental_budget_sizes_the_batch_per_frame(tmp_path):
     assert run(build(tmp_path), "budget") == "ok"
+
+
+def test_texture_signs_isolates_cache_version_0x107_from_0x103(tmp_path):
+    lines = run(build(tmp_path), "version").splitlines()
+    values = dict(part.split("=") for part in lines[0].split())
+    files = dict(part.split("=") for part in lines[1].split())
+    assert int(values["both"]) == 0x103
+    assert int(values["signs"]) == 0x107
+    assert files["file"] == "pipelines-103.bin"
+    assert files["signs_file"] == "pipelines-107.bin"
+    src = (RAIZ / "src" / "native" / "native_renderer.cpp").read_text()
+    assert "REXCVAR_GET(gpu_specialize_texture_signs)" in src.split("InitializeDriverCache", 1)[1]

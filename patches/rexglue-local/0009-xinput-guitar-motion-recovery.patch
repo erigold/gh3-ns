@@ -1,0 +1,185 @@
+diff --git a/include/rex/input/switch/guitar_motion_sensor.h b/include/rex/input/switch/guitar_motion_sensor.h
+--- a/include/rex/input/switch/guitar_motion_sensor.h
++++ b/include/rex/input/switch/guitar_motion_sensor.h
+@@ -19,49 +19,60 @@
+     have_rest_ = keep_rest && have_rest_;
+   }
+ 
+-  void Update(const HidSixAxisSensorState& sample, uint64_t now_ns) {
+-    const auto& a = sample.acceleration;
+-    const double gravity = NormSquared(a);
+-    const double u = y_axis_ ? a.z : a.y;
+-    const double v = y_axis_ ? a.x : a.z;
++  bool Update(const HidSixAxisSensorState& sample, uint64_t now_ns) {
+     if (!(sample.attributes & HidSixAxisSensorAttribute_IsConnected)) {
+       ClearPose();
+-      return;
++      return false;
+     }
+-    if (!(gravity >= 0.75 * 0.75 && gravity <= 1.25 * 1.25) || u*u + v*v < 0.09) {
+-      // Rapid movement can spoil one gravity measurement. Suppress its
+-      // output immediately and retain the rest reference while data is fresh.
+-      if (!calibrated_ || now_ns - latest_ns_ > kGuitarSensorMaxAgeNs) {
+-        ClearPose();
+-      } else {
+-        ClearOutput();
+-      }
+-      return;
+-    }
++    const bool stale = have_sequence_ && now_ns - latest_ns_ > kGuitarSensorMaxAgeNs;
+     if (have_sequence_ && sample.sampling_number == sequence_) {
+-      if (now_ns - latest_ns_ > kGuitarSensorMaxAgeNs) {
++      if (stale) {
+         ClearPose();
+       }
+-      return;
++      return false;
+     }
+-    if (have_sequence_ && (sample.sampling_number < sequence_ ||
+-                           now_ns - latest_ns_ > kGuitarSensorMaxAgeNs)) {
++    if (stale || (have_sequence_ && sample.sampling_number < sequence_)) {
+       ClearPose();
+     }
+     have_sequence_ = true;
+     sequence_ = sample.sampling_number;
+     latest_ns_ = now_ns;
++
++    const auto& a = sample.acceleration;
++    const double gravity = NormSquared(a);
++    const double u = y_axis_ ? a.z : a.y;
++    const double v = y_axis_ ? a.x : a.z;
++    if (calibrated_ && now_ns - last_pose_ns_ > kGuitarSensorMaxAgeNs) {
++      awaiting_neutral_ = true;
++    }
++    if (!(gravity >= 0.75 * 0.75 && gravity <= 1.25 * 1.25) || u*u + v*v < 0.09) {
++      // Fresh transport can carry an unusable gravity vector. Release the
++      // output, but do not discard a known rest reference.
++      rest_samples_ = 0;
++      ClearOutput();
++      return false;
++    }
++    last_pose_ns_ = now_ns;
+     const double angle = std::atan2(v, u) * 57.29577951308232;
+     if (!calibrated_) {
+       LearnRest(angle, gravity, NormSquared(sample.angular_velocity), now_ns);
+-      return;
++      return true;
+     }
+     const double displacement = std::remainder(angle - rest_deg_, 360.0);
++    if (awaiting_neutral_) {
++      // A long gap in orientation requires a valid return to the established
++      // rest. Returning directly in a raised pose cannot start a gesture.
++      if (std::abs(displacement) <= 5.0 && IsQuiet(gravity, NormSquared(sample.angular_velocity))) {
++        awaiting_neutral_ = false;
++      }
++      ClearOutput();
++      return true;
++    }
+     const double directed = invert_ ? -displacement : displacement;
+     if (std::abs(directed) <= range_.start_deg ||
+         (full_excursion_ && std::signbit(directed) != std::signbit(filtered_deg_))) {
+       ClearOutput();
+-      return;
++      return true;
+     }
+     filtered_deg_ += 0.55 * std::remainder(directed - filtered_deg_, 360.0);
+     filtered_deg_ = std::remainder(filtered_deg_, 360.0);
+@@ -71,8 +82,10 @@
+       // stroke while the measured pose remains outside the rest dead zone.
+       full_excursion_ = ry_ == 32767;
+     }
++    return true;
+   }
+ 
++  bool awaiting_neutral() const { return awaiting_neutral_; }
+   bool calibrated() const { return calibrated_; }
+   uint64_t last_sample_ns() const { return latest_ns_; }
+   uint64_t sequence() const { return sequence_; }
+@@ -87,6 +100,10 @@
+     return double(v.x)*v.x + double(v.y)*v.y + double(v.z)*v.z;
+   }
+ 
++  static bool IsQuiet(double gravity, double gyro) {
++    return gravity >= 0.85 * 0.85 && gravity <= 1.15 * 1.15 && gyro <= 0.05 * 0.05;
++  }
++
+   void ClearOutput() {
+     filtered_deg_ = 0;
+     full_excursion_ = false;
+@@ -95,13 +112,14 @@
+ 
+   void ClearPose() {
+     calibrated_ = false;
++    awaiting_neutral_ = false;
+     rest_samples_ = 0;
+     ClearOutput();
+   }
+ 
+   void LearnRest(double angle, double gravity, double gyro, uint64_t now_ns) {
+     if ((have_rest_ && std::abs(std::remainder(angle - rest_deg_, 360.0)) > 5.0) ||
+-        !(gravity >= 0.85 * 0.85 && gravity <= 1.15 * 1.15 && gyro <= 0.05 * 0.05)) {
++        !IsQuiet(gravity, gyro)) {
+       rest_samples_ = 0;
+       return;
+     }
+@@ -129,8 +147,10 @@
+   bool calibrated_ = false;
+   bool have_sequence_ = false;
+   bool have_rest_ = false;
++  bool awaiting_neutral_ = false;
+   uint64_t sequence_ = 0;
+   uint64_t latest_ns_ = 0;
++  uint64_t last_pose_ns_ = 0;
+   uint64_t quiet_since_ns_ = 0;
+   unsigned rest_samples_ = 0;
+   double quiet_origin_deg_ = 0;
+diff --git a/src/input/switch/switch_input_driver.cpp b/src/input/switch/switch_input_driver.cpp
+--- a/src/input/switch/switch_input_driver.cpp
++++ b/src/input/switch/switch_input_driver.cpp
+@@ -285,7 +285,9 @@
+     PhysicalGuitarTilt tilt(range, options_.y_axis, options_.invert);
+     uint64_t source = 0, next_open_ns = 0, next_report_ns = 0;
+     uint64_t read_sum = 0, read_max = 0, convert_sum = 0, convert_max = 0;
+-    unsigned polls = 0, states = 0, fresh = 0;
++    unsigned polls = 0, states = 0, fresh = 0, invalid_poses = 0;
++    double peak_relative_deg = 0;
++    int16_t peak_ry = kGuitarAltRestRy;
+     uint64_t layout = 0, last_advance_ns = 0, last_number = 0;
+     HidSixAxisSensorHandle handle{};
+     bool open = false, have_number = false;
+@@ -343,7 +345,7 @@
+           }
+           continue;
+         }
+-        tilt.Update(sample, before_convert);
++        const bool valid_pose = tilt.Update(sample, before_convert);
+         const auto ry = tilt.Ry(before_convert);
+         if (options_.trace) {
+           const auto read = before_convert - before_read;
+@@ -355,16 +357,23 @@
+           ++polls;
+           states += connected;
+           fresh += advanced;
++          invalid_poses += advanced && !valid_pose;
++          peak_relative_deg = std::max(peak_relative_deg, std::abs(tilt.pitch_deg()));
++          peak_ry = std::max(peak_ry, ry);
+           if (now >= next_report_ns) {
+             REXLOG_INFO("guitar-sensor: polls={} samples={} fresh={} sequence={} calibrated={} "
+                         "rest_deg={:.2f} relative_deg={:.2f} ry={} "
+-                        "read_us={:.2f}/{:.2f} convert_us={:.2f}/{:.2f}",
++                        "read_us={:.2f}/{:.2f} convert_us={:.2f}/{:.2f} "
++                        "invalid_poses={} awaiting_neutral={} peak_deg={:.2f} peak_ry={}",
+                         polls, states, fresh, tilt.sequence(), tilt.calibrated(), tilt.rest_deg(),
+                         tilt.pitch_deg(), ry, read_sum / (1000.0 * polls), read_max / 1000.0,
+-                        convert_sum / (1000.0 * polls), convert_max / 1000.0);
++                        convert_sum / (1000.0 * polls), convert_max / 1000.0,
++                        invalid_poses, tilt.awaiting_neutral(), peak_relative_deg, peak_ry);
+             next_report_ns = now + 1'000'000'000;
+             read_sum = read_max = convert_sum = convert_max = 0;
+-            polls = states = fresh = 0;
++            polls = states = fresh = invalid_poses = 0;
++            peak_relative_deg = 0;
++            peak_ry = kGuitarAltRestRy;
+           }
+         }
+         Publish(source, tilt.last_sample_ns(), ry);
