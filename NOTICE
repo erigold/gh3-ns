@@ -41,6 +41,16 @@ src/rexglue_script_input.h e src/parity_capture.h
   guest, e os endereços de relógio do THPS (mark_clock_*, mark_frame_delta) passam
   a 0 (desligados).
 
+src/custom_songs.h e src/custom_songs.cpp
+  Implementação própria em C++23 (GPL-3.0-or-later) do mesclador automático de
+  catálogo DLC multi-pacote (_gh3ns_catalog_cache/dl2000000000*.pak.xen).
+  Nenhum código-fonte nem recurso proprietário foi copiado para este módulo.
+  Referência técnica consultada para o formato de contêineres Neversoft PAK,
+  estruturas QB big-endian do GH3 (GH3_Download_Songs, download_songlist e
+  download_songlist_props) e compatibilidade com pacotes DLC/FSB3/XMA1:
+  Onyx Music Game Toolkit (mtolly/onyx, https://github.com/mtolly/onyx,
+  GPL-3.0).
+
 O pacote do SD (tools/make_sd_package.sh) é só para uso pessoal: o NRO contém a
 tradução do executável do jogo (generated/) e não pode ser publicado.
 

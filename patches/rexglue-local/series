@@ -10,3 +10,5 @@
 0011-switch-achievement-toast-repaint.patch
 0012-switch-nonblocking-file-sink.patch
 0013-switch-recovery-hooks.patch
+0014-content-manager-list-dlc.patch
+0015-weak-recovery-wake-one.patch

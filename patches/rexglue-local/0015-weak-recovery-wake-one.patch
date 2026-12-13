@@ -1,0 +1,11 @@
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp b/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp
+index bd6f03c6..9f24fc15 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp
+@@ -1,5 +1,5 @@
+ #include <rex/system/gh3_queue_lock_signal.h>
+-extern "C" bool Gh3RecoveryWakeOne();
++extern "C" __attribute__((weak)) bool Gh3RecoveryWakeOne() { return false; }
+ /**
+  ******************************************************************************
+  * Xenia : Xbox 360 Emulator Research Project                                 *

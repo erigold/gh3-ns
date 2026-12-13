@@ -9,10 +9,11 @@ This repository is a fork of [Guillerme Manhaes's original gh3-nx port](https://
 
 ## Current status
 
-- The validated public-source Switch build boots in Switch Application Mode and passes a **4-game global PERF PASS** at 720p handheld (`29.952` new frames/s aggregate, `p99` 33.63–33.69 ms, zero gaps >= 100 ms, Backyard Bash validated with 100% Full Combo), with stage, HUD, controls, audio, and A/V sync verified on physical hardware.
+- The validated public-source Switch build boots in Switch Application Mode and passes a **4-game global PERF PASS** at 720p handheld (`29.952` new frames/s baseline; `29.933` new frames/s re-verified on `feature/custom-songs`, `p99` 33.63–33.67 ms, zero gaps >= 100 ms, 100% Full Combo on *Slow Ride* and *Hit Me With Your Best Shot*), with stage, HUD, controls, audio, and A/V sync verified on physical hardware.
 - First-run cold-cache gameplay (0 KiB initial cache) completes a full song in Backyard Bash with the highway and notes visible from the start, zero SD I/O stalls on the render ring thread, and all three cache layers (`0x107` pipeline manifest, NVK driver cache, and optimized SPIR-V modules) persisted automatically for subsequent launches.
+- **Custom Songs** are supported and verified end to end on physical Nintendo Switch using the original GH3 DLC engine: drop independent unpacked Xbox 360 GH3 DLC song folders into the Switch user data directory with no NRO recompile required.
 - The native renderer and the emulated Xenos backend are available on macOS. Use windowed mode for host tests. Resizing can stall the MoltenVK drawable.
-- The Switch performance configuration skips the shadow-map and bloom passes. Physical guitar tilt remains unverified. Custom songs are planned.
+- The Switch performance configuration skips the shadow-map and bloom passes. Physical guitar tilt remains unverified.
 
 ## Switch performance checkpoint
 
@@ -31,7 +32,7 @@ The [December 12, 2026 PERF PASS checkpoint](docs/sessions/2026-12-12-switch-per
 
 FPS counts newly accepted frontbuffers after PM4 submit. Compared against the earlier [December 8, 2026 checkpoint](docs/sessions/2026-12-08-switch-30fps.md) (`29.85 new frames/s`, `5.16 / 1k` misses, `23 FPS` worst second, and unexplained post-achievement `66.6 ms` p99 regressions), the integrated public-source build resolves both the achievement-toast Vulkan queue contention and residual `step(2,2)` vblank overshoots while making cold-cache startup playable end to end.
 
-Clean-checkout verification on the public source tree passes `tools/setup_sdk.sh --check` (`16` `project8-sw` patches + `12` local patches on ReXGlue `f5337cd`), passes **331 host `pytest` cases** (zero new failures; only the pre-existing `test_codigo_gerado_sem_chamada_via_wrapper` check on stock codegen remains), and builds a validated `NRO0` from scratch via Docker.
+Clean-checkout verification on the public source tree passes `tools/setup_sdk.sh --check` (`16` `project8-sw` patches + `14` local patches on ReXGlue `f5337cd`), passes the host `pytest` suite (including `tests/test_custom_songs.py` catalog robustness tests), and builds a validated `NRO0` from scratch via Docker.
 
 The [porting playbook](docs/porting-playbook.md) preserves the original author's October 2026 measurements and methods alongside the December 2026 Switch findings.
 
@@ -110,6 +111,60 @@ Start Homebrew Menu in **Application Mode** by holding **R** while launching an 
 - The public Switch build uses the ReXGlue controller mapping and the original game's gamepad layout.
 - The validated checkpoint's alternate guitar mapping used **A/B/Y/X/L** for the five frets, **Up/Down** on the D-pad to strum, **Plus** for Start, and **Minus** for Star Power.
 
+## Custom Songs
+
+Guitar Hero III on Switch supports external custom songs through the original Xbox 360 GH3 DLC subsystem — no gameplay engine rewrite and **no NRO recompile** per new song.
+
+### Compatible package format
+
+Each custom song lives in its own unpacked Xbox 360 GH3 DLC folder containing the standard Neversoft GH3 DLC files (such as the unpacked output produced by [Onyx Music Game Toolkit](https://github.com/mtolly/onyx)):
+
+- `dl<N>.pak.xen` — DLC script package (optional or empty GH3 QB header).
+- `dl<N>_text.pak.xen` (plus optional localized variants `_text_f`, `_text_g`, `_text_i`, `_text_s`) — uncompressed Neversoft PAK with big-endian GH3 QB metadata (`GH3_Download_Songs`, `download_songlist`, `download_songlist_props`).
+- `dlc<id>_song.pak.xen` — song chart (`songs\dlc<id>.mid.qb`: notes, difficulties, fretbars, time signatures, Star Power, markers).
+- `dlc<id>.fsb.xen` and `dlc<id>.dat.xen` — GH3-encrypted FSB3/XMA1 multi-stream audio (`preview`, `song`, `guitar`, `rhythm`) and sorted `.dat` stream table.
+
+### Installation path
+
+Copy each song folder under the game's ReXGlue user-data DLC directory (Title ID `415607F7`, Marketplace Content type `00000002`):
+
+```text
+sdmc:/switch/gh3-nx/gh3/0000000000000000/415607F7/00000002/
+  my_custom_song_01/
+    dl100001.pak.xen
+    dl100001_text.pak.xen
+    dlc100001_song.pak.xen
+    dlc100001.fsb.xen
+    dlc100001.dat.xen
+  my_custom_song_02/
+    ...
+```
+
+If `--user_data_root` is overridden in `gh3.toml` or launch arguments, place the `0000000000000000/415607F7/00000002/` hierarchy under that directory instead. Original disc files under `game/` and saved progress under `B13EBABEBABEBABE/415607F7/00000001/` remain untouched.
+
+### Adding, updating, and removing songs
+
+- **Add a song:** copy its unpacked folder into `.../0000000000000000/415607F7/00000002/` and launch GH3. Open **Quickplay → Setlist → L (Downloads)** (`DOWNLOADED SONGS`).
+- **Update a song:** replace the files inside its folder; the changed file size/mtime automatically invalidates and rebuilds the merged catalog on the next launch.
+- **Remove a song:** delete its folder; the catalog rebuilds automatically on next boot (and deletes `_gh3ns_catalog_cache/` when fewer than two packages remain).
+
+### Automatic catalog cache (`_gh3ns_catalog_cache`)
+
+Stock GH3 only loads the single highest-numbered `dl<N>_text.pak.xen` across mounted DLC packages, which hides songs from other folders. At startup (`OnPostSetup`), [src/custom_songs.cpp](src/custom_songs.cpp) scans all song folders under `.../415607F7/00000002/`:
+
+- **0 or 1 package:** no synthetic cache is created (any stale `_gh3ns_catalog_cache/` is removed), and GH3 loads the single package directly.
+- **2 or more packages:** extracts `download_songlist_props` from every valid package (including legitimate multi-song Xbox 360 DLC packs), deduplicates by song checksum, sorts alphabetically by title, and writes a merged `dl2000000000.pak.xen` + 5 localized `dl2000000000_text*.pak.xen` into `_gh3ns_catalog_cache/` using atomic `.tmp` → rename writes.
+- **Fast-path & crash recovery:** a `.manifest_sig` signature file is written last; unchanged libraries skip rebuild in under 1 ms, while any interrupted or truncated write is detected and rebuilt cleanly on the next boot.
+- **Fault isolation:** incomplete folders or corrupted/malformed PAK/QB files are skipped without blocking boot or preventing valid custom songs and original disc songs from loading.
+
+### Known limitations
+
+- Catalog merging reads uncompressed `dl<N>_text.pak.xen` containers (matching standard Xbox 360 GH3 DLC and Onyx output); compressed `.pak.xen` catalog metadata is not merged.
+- Audio must be in GH3 Xbox 360 encrypted FSB3/XMA1 format paired with a matching `.dat.xen` index.
+- If two packages define the exact same song checksum, the merger deduplicates deterministically by sorted folder name (the later folder wins).
+- Do not manually edit `_gh3ns_catalog_cache/`; it is managed automatically by the port.
+- A dedicated external song converter and UI are planned for the next phase; this repository does not distribute songs, charts, or proprietary game scripts.
+
 ## How the original port was built
 
 The initial port used an agent harness driven by short `claude -p` sessions gated by executable acceptance commands. The harness covered boot, frame captures, renderer parity, and skipped draws. The [porting playbook](docs/porting-playbook.md) records reusable findings.
@@ -127,11 +182,13 @@ The initial port used an agent harness driven by short `claude -p` sessions gate
 
 **Build and runtime.** [devkitPro](https://devkitpro.org/), [devkitA64](https://github.com/devkitPro/buildscripts), and [libnx](https://github.com/switchbrew/libnx) provide the Switch toolchain and runtime support. The graphics stack uses [Vulkan](https://www.khronos.org/vulkan/), [glslang](https://github.com/KhronosGroup/glslang), and [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools). The macOS path uses [MoltenVK](https://github.com/KhronosGroup/MoltenVK) and [SDL](https://github.com/libsdl-org/SDL). ReXGlue uses its pinned [FFmpeg dependency](https://github.com/wmarti/FFmpeg) for audio decoding.
 
-**Development and validation.** [Ghidra](https://ghidra-sre.org/) and REA were used for local binary analysis. [sys-clk](https://github.com/retronx-team/sys-clk), [nxlink](https://github.com/switchbrew/switch-tools), and a T16C build of [sys-botbase](https://github.com/olliz0r/sys-botbase) supported clock validation, NRO transfer, and repeatable input. [Claude Code](https://www.anthropic.com/claude-code) assisted the original port. [OpenAI Codex](https://openai.com/codex/) assisted checkpoint reconstruction, hardware validation, and consolidation.
+**Custom Songs technical reference.** [Onyx Music Game Toolkit](https://github.com/mtolly/onyx) by Michael Tolly (`mtolly/onyx`, GPL-3.0) was consulted strictly as a technical reference for Neversoft PAK container layout, big-endian GH3 QB metadata/chart structures, and GH3 FSB3/XMA1 packaging. The multi-song catalog merger in [src/custom_songs.h](src/custom_songs.h) and [src/custom_songs.cpp](src/custom_songs.cpp) is an original clean-room C++23 implementation with no copied code or proprietary scripts. See [NOTICE](NOTICE) for the full breakdown of copied code versus technical references.
+
+**Development and validation.** [Ghidra](https://ghidra-sre.org/) and REA were used for local binary analysis. [sys-clk](https://github.com/retronx-team/sys-clk), [nxlink](https://github.com/switchbrew/switch-tools), DBI FTP, and a T16C build of [sys-botbase](https://github.com/olliz0r/sys-botbase) supported clock validation, NRO transfer, and repeatable input. [Claude Code](https://www.anthropic.com/claude-code) assisted the original port. [OpenAI Codex](https://openai.com/codex/) assisted checkpoint reconstruction, hardware validation, and consolidation. **Google Gemini / Antigravity** assisted the December 2026 PERF PASS closure, Custom Songs reverse engineering, SDK DLC fix (`0014`), catalog merger implementation, and hardware verification.
 
 ## Roadmap
 
-The next functional milestone is loading and completing one external song using the original GH3 engine while preserving the stock catalog and the Switch regression baseline. [Onyx](https://github.com/mtolly/onyx) is a technical reference for MidQB charts, metadata, PAK/QB containers, and FSB audio. A web converter would follow that proof in the game.
+With 720p Switch performance and independent Custom Songs support verified on physical hardware, the next milestone is building a dedicated song converter that outputs unpacked GH3 Switch-compatible DLC packages directly from standard chart/audio sources.
 
 ## License
 

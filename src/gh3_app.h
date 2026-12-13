@@ -17,6 +17,7 @@
 #include <spdlog/details/null_mutex.h>
 #include <spdlog/sinks/base_sink.h>
 
+#include "custom_songs.h"
 #include "dump_gate.h"
 #include "frame_stats.h"
 #include "guest_waits.h"
@@ -105,6 +106,15 @@ class Gh3App : public rex::ReXApp {
   // Captura da saída do guest (src/parity_capture.h): parada até --parity_capture_frames, F10 ou uma marca
   // do roteiro pedida em --mark_screenshot (src/mark_screenshot.h), que vira mark_<nome>_<modo>.png.
   void OnPostSetup() override {
+    {
+      const auto cs = gh3::custom_songs::SyncCatalog(runtime()->user_data_root());
+      if (!cs.error.empty()) {
+        REXLOG_WARN("custom_songs: sync failed: {}", cs.error);
+      } else if (cs.packages_scanned > 0 || cs.cache_removed) {
+        REXLOG_INFO("custom_songs: {} DLC package(s), {} merged song(s) (rebuilt={}, removed={})",
+                    cs.packages_scanned, cs.songs_merged, cs.cache_rebuilt, cs.cache_removed);
+      }
+    }
     parity_capture_.Start(runtime());
 #ifdef __SWITCH__
     gh3::audio_probe::Initialize();

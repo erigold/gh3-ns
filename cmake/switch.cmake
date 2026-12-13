@@ -70,6 +70,7 @@ endif()
 # --whole-archive), então o renderer nativo e a GPU emulada linkam direto nele; não existe a
 # cópia OBJECT gh3_gpu_xenos do build do Mac.
 add_executable(gh3 src/main.cpp
+    src/custom_songs.cpp
     src/switch_audio_probe.cpp
     src/switch_pcm_credits.cpp
     src/native/gh3_native_system.cpp

@@ -25,6 +25,7 @@ option(GH3_NATIVE_RENDERER "Renderer nativo do project8-sw (exige o SDK patchead
 # Sources
 set(GH3_SOURCES
     src/main.cpp
+    src/custom_songs.cpp
 )
 if(GH3_NATIVE_RENDERER)
     list(APPEND GH3_SOURCES
