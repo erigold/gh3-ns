@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>GH3 Switch Web Converter — Phase 4.1 PoC</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 820px; margin: 2rem auto; padding: 0 1rem; color: #111; }
+    h1 { font-size: 1.4rem; margin-bottom: 0.25rem; }
+    .sub { color: #555; margin-top: 0; font-size: 0.92rem; }
+    .box { border: 1px solid #ccc; border-radius: 8px; padding: 1rem; margin: 1rem 0; background: #fafafa; }
+    label { display: inline-block; margin-right: 1rem; }
+    button { padding: 0.5rem 1rem; font-size: 0.95rem; cursor: pointer; }
+    pre { background: #1e1e1e; color: #e5e5e5; padding: 0.75rem; border-radius: 6px; overflow-x: auto; font-size: 0.82rem; }
+    .ok { color: #0a7a2f; font-weight: 600; }
+    .err { color: #b00020; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <h1>GH3 Switch — Client-Side Clone Hero Converter (Phase 4.1 PoC)</h1>
+  <p class="sub">100% in-browser (Pyodide + freestanding XMA1 WebAssembly + Web Audio API). No files leave your device.</p>
+
+  <div class="box">
+    <p><input id="folderInput" type="file" webkitdirectory multiple /></p>
+    <p>
+      <label>Open notes:
+        <select id="openNotes">
+          <option value="green" selected>Map to Green (default)</option>
+          <option value="drop">Drop</option>
+        </select>
+      </label>
+      <label>XMA1 Quality:
+        <input id="quality" type="number" min="1" max="100" value="60" style="width: 4rem;" />
+      </label>
+      <button id="convertBtn" disabled>Convert to GH3 DLC ZIP</button>
+    </p>
+    <p id="status">Select a Clone Hero song folder to begin.</p>
+    <p id="downloadArea"></p>
+  </div>
+
+  <pre id="log"></pre>
+
+  <script type="module">
+    import { AUDIO_EXTS, prepareAudioStreams } from "./audio_browser.js";
+
+    const folderInput = document.getElementById("folderInput");
+    const openNotesEl = document.getElementById("openNotes");
+    const qualityEl = document.getElementById("quality");
+    const convertBtn = document.getElementById("convertBtn");
+    const statusEl = document.getElementById("status");
+    const downloadArea = document.getElementById("downloadArea");
+    const logEl = document.getElementById("log");
+
+    let selectedFiles = [];
+    let worker = null;
+
+    function log(line) {
+      logEl.textContent += `[${new Date().toISOString().slice(11, 23)}] ${line}\n`;
+    }
+
+    function setStatus(text, cls = "") {
+      statusEl.className = cls;
+      statusEl.textContent = text;
+    }
+
+    function ensureWorker() {
+      if (!worker) worker = new Worker("./worker.js");
+      return worker;
+    }
+
+    function pickSongInputs(fileEntries) {
+      let ini = null;
+      let chart = null;
+      let midi = null;
+      const audio = [];
+      let folderName = "custom_song";
+
+      for (const item of fileEntries) {
+        const name = item.name;
+        const low = name.toLowerCase();
+        if (item.relPath && item.relPath.includes("/")) {
+          const parts = item.relPath.split("/");
+          if (parts.length >= 2) folderName = parts[parts.length - 2];
+        }
+        if (low === "song.ini") ini = item;
+        else if (low === "notes.chart" || (low.endsWith(".chart") && !chart)) chart = item;
+        else if (low === "notes.mid" || (low.endsWith(".mid") && !midi)) midi = item;
+        else {
+          const dot = low.lastIndexOf(".");
+          if (dot >= 0 && AUDIO_EXTS.has(low.slice(dot))) audio.push(item);
+        }
+      }
+
+      if (!chart && !midi) {
+        throw new Error("Folder does not contain notes.chart or notes.mid.");
+      }
+      return {
+        folderName,
+        ini,
+        chartEntry: chart,
+        midEntry: midi,
+        chartFormat: chart ? "chart" : "mid",
+        audio,
+      };
+    }
+
+    /**
+     * Core end-to-end client-side conversion routine (also exposed for automated tests).
+     * @param {Array<{name: string, relPath?: string, file: File}>} fileEntries
+     */
+    async function convertFileEntries(fileEntries, opts = {}) {
+      const tTotal0 = performance.now();
+      const w = ensureWorker();
+      const inputs = pickSongInputs(fileEntries);
+      const openNotesPolicy = opts.openNotesPolicy || openNotesEl.value || "green";
+      const quality = Number(opts.quality || qualityEl.value || 60);
+      const sampleRate = Number(opts.sampleRate || 44100);
+      const pyodideBaseUrl = opts.pyodideBaseUrl || undefined;
+
+      log(`Selected "${inputs.folderName}" (${inputs.chartFormat}, ${inputs.audio.length} audio file(s))`);
+
+      // Step 1: Parse chart & metadata inside Pyodide Web Worker
+      const iniBytes = inputs.ini ? await inputs.ini.file.arrayBuffer() : null;
+      const chartBytes = inputs.chartEntry ? await inputs.chartEntry.file.arrayBuffer() : null;
+      const midBytes = inputs.midEntry ? await inputs.midEntry.file.arrayBuffer() : null;
+
+      const parsed = await new Promise((resolve, reject) => {
+        w.onmessage = (ev) => {
+          const m = ev.data;
+          if (m.type === "status") { setStatus(m.message); log(m.message); }
+          else if (m.type === "ready") { log(`Runtime ready: ${JSON.stringify(m.metrics)}`); }
+          else if (m.type === "chart_parsed") resolve(m);
+          else if (m.type === "error") reject(new Error(m.message));
+        };
+        w.onerror = (err) => reject(new Error(err.message || "Worker error"));
+        const transfers = [];
+        if (iniBytes) transfers.push(iniBytes);
+        if (chartBytes) transfers.push(chartBytes);
+        if (midBytes) transfers.push(midBytes);
+        w.postMessage({
+          type: "parse_chart",
+          pyodideBaseUrl,
+          iniBytes,
+          chartBytes,
+          midBytes,
+          folderName: inputs.folderName,
+          openNotesPolicy,
+          dlcId: opts.dlcId || "",
+          dlName: opts.dlName || "",
+        }, transfers);
+      });
+
+      const plan = parsed.plan;
+      log(`Chart parsed in ${parsed.parseMs} ms -> dlc_id=${plan.dlc_id}, pad=${plan.pad_seconds}s, diffs=${plan.guitar_difficulties.join(",")}`);
+
+      // Step 2: Decode & prepare audio streams via Web Audio API (or pre-provided raw PCM16 for exact binary test)
+      let audioRes;
+      if (opts.predecodedStreams) {
+        audioRes = opts.predecodedStreams;
+      } else {
+        audioRes = await prepareAudioStreams(inputs.audio, {
+          sampleRate,
+          padSeconds: plan.pad_seconds,
+          previewStartMs: plan.preview_start_ms,
+          onProgress: (msg) => { setStatus(msg); log(msg); },
+        });
+      }
+      log(`Audio prepared in ${Math.round(audioRes.decodeMs || 0)} ms (${audioRes.streams.length} streams, ${audioRes.durationSec.toFixed(2)}s)`);
+
+      // Step 3: Transfer PCM16 streams to Worker -> XMA1 WASM encode -> GH3 PAK/QB/FSB3/DAT -> ZIP
+      const result = await new Promise((resolve, reject) => {
+        w.onmessage = (ev) => {
+          const m = ev.data;
+          if (m.type === "status") { setStatus(m.message); log(m.message); }
+          else if (m.type === "done") resolve(m);
+          else if (m.type === "error") reject(new Error(m.message));
+        };
+        w.onerror = (err) => reject(new Error(err.message || "Worker error"));
+
+        const transfers = [];
+        const wireStreams = audioRes.streams.map((s) => {
+          const buf = s.pcm16.buffer.slice(s.pcm16.byteOffset, s.pcm16.byteOffset + s.pcm16.byteLength);
+          transfers.push(buf);
+          return { name: s.name, pcm16Buffer: buf, channels: s.channels, sampleRate: s.sampleRate };
+        });
+
+        w.postMessage({
+          type: "encode_and_package",
+          streams: wireStreams,
+          durationSec: audioRes.durationSec,
+          quality,
+        }, transfers);
+      });
+
+      const totalMs = Math.round(performance.now() - tTotal0);
+      const jsHeapMb = performance.memory ? +(performance.memory.usedJSHeapSize / 1048576).toFixed(1) : null;
+      result.metrics = {
+        ...result.metrics,
+        parseMs: parsed.parseMs,
+        decodeMs: Math.round(audioRes.decodeMs || 0),
+        totalMs,
+        jsHeapMb,
+      };
+      log(`DONE in ${totalMs} ms -> ${result.filename} (${result.report.zip_bytes} bytes)`);
+      log(`Metrics: ${JSON.stringify(result.metrics)}`);
+      return result;
+    }
+
+    folderInput.addEventListener("change", () => {
+      selectedFiles = Array.from(folderInput.files || []).map((f) => ({
+        name: f.name,
+        relPath: f.webkitRelativePath || f.name,
+        file: f,
+      }));
+      convertBtn.disabled = selectedFiles.length === 0;
+      setStatus(`Loaded ${selectedFiles.length} file(s) from folder.`);
+    });
+
+    convertBtn.addEventListener("click", async () => {
+      convertBtn.disabled = true;
+      downloadArea.innerHTML = "";
+      logEl.textContent = "";
+      try {
+        const res = await convertFileEntries(selectedFiles);
+        const blob = new Blob([res.zipBuffer], { type: "application/zip" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = res.filename;
+        a.textContent = `Download ${res.filename} (${(res.report.zip_bytes / 1048576).toFixed(2)} MB)`;
+        downloadArea.appendChild(a);
+        setStatus(`Success! ${res.report.title} (${res.report.dlc_id}) converted in ${res.metrics.totalMs} ms.`, "ok");
+      } catch (err) {
+        setStatus(`Error: ${err.message}`, "err");
+        log(`ERROR: ${err.message}`);
+      } finally {
+        convertBtn.disabled = false;
+      }
+    });
+
+    // Expose programmatic test API for automated real-browser verification
+    window.__gh3ConvertFiles = convertFileEntries;
+    window.__gh3PocReady = true;
+  </script>
+</body>
+</html>

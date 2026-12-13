@@ -184,7 +184,11 @@ python3 tools/gh3_convert.py /path/to/song-folder --dry-run
   - Open notes default to green (`--open-notes green`, or `--open-notes drop` to omit).
   - Non-GH3 tracks (drums, vocals, keys, 6-fret GHL guitar) are ignored with explicit warnings; songs without any 5-fret guitar track fail cleanly with a descriptive error.
   - Missing difficulties (e.g. Expert-only charts) are preserved accurately as empty tracks rather than synthesized silently.
-- **Modular WebAssembly-ready core:** pure conversion logic (`tools/gh3_converter/core/`) has zero OS or filesystem dependencies, keeping `ffmpeg` isolated in [tools/gh3_converter/audio.py](tools/gh3_converter/audio.py) and the standalone C99 XMA1 encoder in [tools/gh3_converter/xma/](tools/gh3_converter/xma/) ready for future browser/WASM packaging.
+- **Modular WebAssembly-ready core & browser PoC:** pure conversion logic (`tools/gh3_converter/core/`) has zero OS or filesystem dependencies, keeping `ffmpeg` isolated in [tools/gh3_converter/audio.py](tools/gh3_converter/audio.py). A verified 100% client-side browser PoC lives in [tools/web_converter/](tools/web_converter/) using Pyodide (`v0.27.5`, MPL-2.0) in a Web Worker, Web Audio API, and a freestanding 55 KB `xma1.wasm` build ([tools/gh3_converter/xma/build_wasm.sh](tools/gh3_converter/xma/build_wasm.sh)). Build and serve locally with:
+
+```bash
+python3 tools/web_converter/serve.py --port 8765
+```
 
 ### Known limitations
 

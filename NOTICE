@@ -59,15 +59,19 @@ tools/gh3_converter/xma/xma_encode.c, xma_encode.h e xma_tables.h
     Copyright (c) 2007 Baptiste Coudurier, Benjamin Larsson, Ulion
     Copyright (c) 2008 - 2009 Sascha Sommer
   xma_encode.c referencia o decodificador FFmpeg libavcodec/wmaprodec.c.
-  tools/gh3_converter/xma/xma1_enc.c é um wrapper CLI original em C99 sob
-  GPL-3.0-or-later.
+  tools/gh3_converter/xma/xma1_enc.c e tools/gh3_converter/xma/xma1_wasm.c
+  (com headers freestanding em wasm_include/ e script build_wasm.sh) são
+  wrappers originais em C99 sob GPL-3.0-or-later.
 
-tools/gh3_convert.py e tools/gh3_converter/
-  Implementação própria em Python (GPL-3.0-or-later) do conversor de músicas
-  de Clone Hero (.chart / .mid / song.ini / áudio) para pacotes DLC do GH3
-  Xbox 360 / Switch. Referência técnica consultada para especificação dos
-  formatos Neversoft PAK, MidQB, metadados GH3, tabela .dat.xen e criptografia
-  FSB3: Onyx Music Game Toolkit (mtolly/onyx, GPL-3.0).
+tools/gh3_convert.py, tools/gh3_converter/ e tools/web_converter/
+  Implementação própria em Python/JS/HTML (GPL-3.0-or-later) do conversor CLI e
+  da prova de conceito/portal web 100% cliente de músicas de Clone Hero para
+  pacotes DLC do GH3 Xbox 360 / Switch. Referência técnica consultada para
+  especificação dos formatos Neversoft PAK, MidQB, metadados GH3, tabela
+  .dat.xen e criptografia FSB3: Onyx Music Game Toolkit (mtolly/onyx, GPL-3.0).
+  O modo navegador carrega em tempo de execução o Pyodide (v0.27.5, MPL-2.0,
+  com CPython PSF-2.0 e runtime Emscripten MIT/NCSA) diretamente no Web Worker
+  do usuário, sem envio de arquivos a servidores.
 
 O pacote do SD (tools/make_sd_package.sh) é só para uso pessoal: o NRO contém a
 tradução do executável do jogo (generated/) e não pode ser publicado.
