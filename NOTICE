@@ -51,6 +51,20 @@ src/custom_songs.h e src/custom_songs.cpp
   Onyx Music Game Toolkit (mtolly/onyx, https://github.com/mtolly/onyx,
   GPL-3.0).
 
+tools/gh3_converter/xma/xma_encode.c, xma_encode.h e xma_tables.h
+  Codificador XMA1 em C99 copiado de Onyx Music Game Toolkit
+  (mtolly/onyx, https://github.com/mtolly/onyx, haskell/packages/onyx-lib/cbits/,
+  GPL-3.0), baseado nas rotinas de codificação WMA/XMA do FFmpeg.
+  tools/gh3_converter/xma/xma1_enc.c é um wrapper CLI original em C99 sob
+  GPL-3.0-or-later.
+
+tools/gh3_convert.py e tools/gh3_converter/
+  Implementação própria em Python (GPL-3.0-or-later) do conversor de músicas
+  de Clone Hero (.chart / .mid / song.ini / áudio) para pacotes DLC do GH3
+  Xbox 360 / Switch. Referência técnica consultada para especificação dos
+  formatos Neversoft PAK, MidQB, metadados GH3, tabela .dat.xen e criptografia
+  FSB3: Onyx Music Game Toolkit (mtolly/onyx, GPL-3.0).
+
 O pacote do SD (tools/make_sd_package.sh) é só para uso pessoal: o NRO contém a
 tradução do executável do jogo (generated/) e não pode ser publicado.
 
