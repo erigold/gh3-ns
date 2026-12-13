@@ -54,7 +54,11 @@ src/custom_songs.h e src/custom_songs.cpp
 tools/gh3_converter/xma/xma_encode.c, xma_encode.h e xma_tables.h
   Codificador XMA1 em C99 copiado de Onyx Music Game Toolkit
   (mtolly/onyx, https://github.com/mtolly/onyx, haskell/packages/onyx-lib/cbits/,
-  GPL-3.0), baseado nas rotinas de codificação WMA/XMA do FFmpeg.
+  GPL-3.0). xma_tables.h contém tabelas Huffman e de bandas copiadas de
+  FFmpeg (libavcodec/wmaprodata.h, LGPL-2.1-or-later):
+    Copyright (c) 2007 Baptiste Coudurier, Benjamin Larsson, Ulion
+    Copyright (c) 2008 - 2009 Sascha Sommer
+  xma_encode.c referencia o decodificador FFmpeg libavcodec/wmaprodec.c.
   tools/gh3_converter/xma/xma1_enc.c é um wrapper CLI original em C99 sob
   GPL-3.0-or-later.
 
