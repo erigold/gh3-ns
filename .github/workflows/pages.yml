@@ -30,10 +30,10 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Install LLVM/LLD for wasm32 build and pytest
+      - name: Install LLVM/LLD, ffmpeg, and pytest
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang lld
+          sudo apt-get install -y --no-install-recommends clang lld ffmpeg
           python3 -m pip install --upgrade pytest
 
       - name: Build and verify static portal (relative paths for /gh3-ns/)
