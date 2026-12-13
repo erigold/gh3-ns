@@ -70,9 +70,11 @@ def _make_wav_bytes(duration_s: float = 4.0, sr: int = 44100, freq_l: float = 22
 @pytest.mark.skipif(not _has_wasm_toolchain(), reason="LLVM wasm32 + wasm-ld + node required")
 def test_web_poc_build_and_9_of_9_bit_exact_equivalence(tmp_path: Path) -> None:
     poc_out = tmp_path / "poc"
-    sizes = build_poc(poc_out)
+    sizes = build_poc(poc_out, verify=True)
     assert 10_000 < sizes["xma1.wasm"] < 120_000
     assert sizes["core_bundle.zip"] > 10_000
+    assert (poc_out / ".nojekyll").is_file()
+    assert (poc_out / "build-manifest.json").is_file()
 
     # Verify core_bundle.zip includes every pure-Python core module
     core_expected = {p.name for p in (REPO_ROOT / "tools/gh3_converter/core").glob("*.py")}
@@ -210,3 +212,15 @@ const fs = require("fs");
         h_nat = hashlib.sha256(nat_files[fname]).hexdigest()
         h_wasm = hashlib.sha256(wasm_files[fname]).hexdigest()
         assert h_nat == h_wasm, f"SHA-256 mismatch on {fname}: native={h_nat} vs wasm={h_wasm}"
+
+
+def test_github_pages_workflow_is_manual_and_verified() -> None:
+    wf = REPO_ROOT / ".github" / "workflows" / "pages.yml"
+    assert wf.is_file()
+    txt = wf.read_text(encoding="utf-8")
+    assert "workflow_dispatch:" in txt
+    assert "push:" not in txt
+    assert "build_poc.py --out out/site --verify" in txt
+    assert "tools/check_no_game_content.sh" in txt
+    assert "actions/deploy-pages@v4" in txt
+

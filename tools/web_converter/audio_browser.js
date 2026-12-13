@@ -198,6 +198,12 @@ function buildPreviewI16(allDecoded, rawMaxFrames, sampleRate, previewStartMs, d
   return quantizeI16(outL, outR, 1.0);
 }
 
+function checkAborted(signal) {
+  if (signal && signal.aborted) {
+    throw new DOMException("Conversion cancelled by user.", "AbortError");
+  }
+}
+
 /**
  * Decode, mix, pad, and quantize all streams required for GH3 FSB3 encoding.
  * Returns { streams: Array<{name, pcm16: Int16Array, channels: 2, sampleRate}>, durationSec (pre-pad!), decodeMs }.
@@ -207,11 +213,13 @@ export async function prepareAudioStreams(audioEntries, {
   padSeconds = 0,
   previewStartMs = 0,
   onProgress = () => {},
+  signal = null,
 } = {}) {
   const t0 = performance.now();
+  checkAborted(signal);
   const stems = classifyAudioStems(audioEntries);
   if (stems.backing.length === 0 && stems.guitar.length === 0 && stems.rhythm.length === 0) {
-    throw new Error("No supported audio files found in folder (.ogg, .opus, .mp3, .wav, .flac).");
+    throw new Error("No supported audio files found in folder (.ogg, .opus, .mp3, .wav, .flac, .m4a).");
   }
 
   const allFiles = [
@@ -223,9 +231,11 @@ export async function prepareAudioStreams(audioEntries, {
   const decodedByGroup = { backing: [], guitar: [], rhythm: [] };
   let rawMaxFrames = 0;
   for (let i = 0; i < allFiles.length; i++) {
+    checkAborted(signal);
     const { group, entry } = allFiles[i];
-    onProgress(`Decoding audio (${i + 1}/${allFiles.length}): ${entry.name}`);
+    onProgress(`Decoding audio (${i + 1}/${allFiles.length}): ${entry.name}`, (i + 0.5) / allFiles.length);
     const dec = await decodeAndResample(entry.file, sampleRate);
+    checkAborted(signal);
     decodedByGroup[group].push(dec);
     if (dec.length > rawMaxFrames) rawMaxFrames = dec.length;
   }
