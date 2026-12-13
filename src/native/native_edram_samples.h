@@ -55,6 +55,11 @@ struct AliasBlit {
 
 // guest_msaa: log2 of the guest sample count of the 1-sample image (pitch src_pitch, src_height rows);
 // dst_width/dst_height: the size of the 1x target. The region is cut so the upscaled one fits.
+// Pitch of the 1x EDRAM target mirrored by a 1-sample alias of alias_msaa.
+inline uint32_t FullPitchForAlias(uint32_t alias_pitch, uint32_t alias_msaa) {
+  return alias_pitch * (alias_msaa >= 2 ? 2u : 1u);
+}
+
 // Altura util da imagem 1 amostra de uma superficie 4x: a altura do alvo 1x dividida pelo
 // empilhamento vertical das amostras. O resto do alvo (ate 2048) e' lixo do scissor default.
 inline uint32_t AliasHeight(uint32_t full_height, uint32_t guest_msaa) {

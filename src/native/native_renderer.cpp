@@ -137,8 +137,8 @@ REXCVAR_DEFINE_STRING(gh3_native_scene_upscale, "linear", "GH3",
                       "gh3_native_scene_scale < 1 e alvo de cor R8G8B8A8_UNORM (T47). O bool "
                       "gh3_native_scene_cas=true da T32 ainda seleciona o cas quando este é linear");
 REXCVAR_DEFINE_BOOL(gh3_native_skip_shadows, false, "GH3",
-                    "Experimento de FPS: pula os draws do mapa de sombra (alvo cor base 0, pitch 160); "
-                    "a sombra fica com o conteudo do frame anterior");
+                    "Experimento de FPS: pula os draws depth-only dos mapas de sombra "
+                    "(base 0, pitch 1040/560), mantendo os clears para evitar artefatos");
 REXCVAR_DEFINE_BOOL(gh3_native_skip_bloom, false, "GH3",
                     "Experimento de FPS: pula os draws do bloom (alvo cor base 1440, pitch 320); "
                     "o brilho fica com o conteudo do frame anterior");
@@ -3149,8 +3149,10 @@ void Renderer::Impl::SyncAliasTarget(RenderTarget* target) {
     if (it == render_targets.end()) continue;
     RenderTarget* source = it->second.get();
     if (source->alias_seq <= target->synced_seq) continue;
+    const uint32_t target_h =
+        target->known_1x_height ? std::min(target->height, target->known_1x_height) : target->height;
     edram::AliasBlit extent =
-        edram::AliasBlitExtent(guest_msaa, source->width, source->height, target->width, target->height);
+        edram::AliasBlitExtent(guest_msaa, source->width, source->height, target->width, target_h);
     target->synced_seq = source->alias_seq;
     if (!extent.valid) continue;
     BlitTarget(source, target, int32_t(extent.src_w), int32_t(extent.src_h), int32_t(extent.dst_w),
@@ -3684,11 +3686,16 @@ RenderTarget* Renderer::Impl::CreateOrGetRenderTarget(const RenderTargetKey& key
   // o blit do alias (SyncAliasTarget) só usa as primeiras full/2 linhas.
   if (alias_cap && key.alias_msaa) {
     RenderTargetKey full_key = key;
+    full_key.pitch = edram::FullPitchForAlias(key.pitch, key.alias_msaa);
     full_key.alias_msaa = 0;
     auto fit = render_targets.find(full_key);
-    const uint32_t cap = fit != render_targets.end()
-                             ? edram::AliasHeight(fit->second->height, key.alias_msaa)
-                             : 1024u;
+    const uint32_t full_h =
+        fit != render_targets.end()
+            ? (fit->second->known_1x_height
+                   ? std::min(fit->second->height, fit->second->known_1x_height)
+                   : fit->second->height)
+            : 2048u;
+    const uint32_t cap = edram::AliasHeight(full_h, key.alias_msaa);
     min_height = std::min(min_height, std::max(16u, cap));
   }
   // T16: a imagem escalada da cena; min_height continua em pixels do jogo.
@@ -4508,10 +4515,14 @@ bool Renderer::Impl::BuildDrawSetup(uint32_t initiator_value) {
   // alvo para que os draws 4x com scissor default (8192) nao paguem 2048 linhas na proxima volta.
   if (guest_msaa == 0 && st.scissor.extent[1] < 8192) {
     for (RenderTarget* rt : targets.color) {
-      if (rt) rt->known_1x_height = std::max(rt->known_1x_height, needed_height);
+      if (rt && needed_height > rt->known_1x_height) {
+        rt->known_1x_height = needed_height;
+        ++rt_generation;
+      }
     }
-    if (targets.depth) {
-      targets.depth->known_1x_height = std::max(targets.depth->known_1x_height, needed_height);
+    if (targets.depth && needed_height > targets.depth->known_1x_height) {
+      targets.depth->known_1x_height = needed_height;
+      ++rt_generation;
     }
   }
   // O cap do render area dos draws 4x: no modo samples-as-pixels o alvo e' 1x (altura cheia);
@@ -4519,16 +4530,18 @@ bool Renderer::Impl::BuildDrawSetup(uint32_t initiator_value) {
   // T24/F1.2: vale para 1x tambem. Um draw com o scissor default (8192) cobre "o EDRAM inteiro";
   // a altura real do alvo e' a que os draws explicitos ja revelaram (known_1x_height). No alias do
   // T15 a imagem 4x so precisa dessa altura dividida pelo empilhamento (2).
-  if (st.scissor.extent[1] >= 8192 && targets.color[0]) {
+  if (const RenderTarget* ref_rt = targets.color[0] ? targets.color[0] : targets.depth;
+      st.scissor.extent[1] >= 8192 && ref_rt) {
     uint32_t useful = 0;
     if (guest_msaa == 0 || msaa_as_samples) {
-      useful = targets.color[0]->known_1x_height;
+      useful = ref_rt->known_1x_height;
     } else {
-      RenderTargetKey full_key = targets.color[0]->key;
+      RenderTargetKey full_key = ref_rt->key;
+      full_key.pitch = edram::FullPitchForAlias(full_key.pitch, full_key.alias_msaa);
       full_key.alias_msaa = 0;
       auto fit = render_targets.find(full_key);
       if (fit != render_targets.end()) useful = fit->second->known_1x_height;
-      if (useful) useful = std::max(16u, useful / 2);
+      if (useful) useful = std::max(16u, edram::AliasHeight(useful, ref_rt->key.alias_msaa));
     }
     if (useful) st.needed_height = std::min(st.needed_height, useful);
   }
@@ -4790,12 +4803,17 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
   VulkanShader* ps = st.ps;
   const PassTargets& targets = st.targets;
   if (const RenderTarget* c0 = targets.color[0]) {
-    // Experimentos de corte de passe (o perfil mostrou ~5 ms cada): o alvo fica com o conteudo
-    // anterior, o que serve para medir o teto de GPU e para um modo de desempenho opcional.
-    if (REXCVAR_GET(gh3_native_skip_shadows) && c0->key.base_tiles == 0 && c0->key.pitch == 160) {
+    // O passe de bloom (base 1440, pitch 320) clareava demais a cena no renderer nativo.
+    // Nota: c0 base 0 pitch 160 (Cb0p160a2) NAO e' shadow map — e' o Clear() 4x-alias dos
+    // 6 impostores de plateia 256x512 (Cb0p320); pula-lo deixava alfa opaco e mips acumulados.
+    if (REXCVAR_GET(gh3_native_skip_bloom) && c0->key.base_tiles == 1440 && c0->key.pitch == 320) {
       return skip(15);
     }
-    if (REXCVAR_GET(gh3_native_skip_bloom) && c0->key.base_tiles == 1440 && c0->key.pitch == 320) {
+  } else if (const RenderTarget* d = targets.depth) {
+    // Os mapas de sombra reais do GH3 sao depth-only (1024x1024 pitch 1040 e 512x512 pitch 560).
+    // Pular apenas os casters 1x mantem os clears (alias_msaa != 0) intactos em Z=1.0.
+    if (REXCVAR_GET(gh3_native_skip_shadows) && d->key.base_tiles == 0 && !d->key.alias_msaa &&
+        (d->key.pitch == 1040 || d->key.pitch == 560)) {
       return skip(15);
     }
   }

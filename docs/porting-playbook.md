@@ -972,3 +972,36 @@ Quatro sintomas resolvidos no fechamento do PERF PASS 720p (ver [docs/sessions/2
   (`0012-switch-nonblocking-file-sink.patch`). Pré-traduzir globalmente os 4.367 microcódigos no boot foi
   **descartado** (saturação de I/O na SD e aquecimento).
 
+
+## 16. Plateia em cartões opacos (`Cb0p160a2`) e cap de altura em alias 4× T24 (2026-12-12)
+
+- **Sintoma:** No Switch (`gh3_native_msaa_as_samples = false` e `gh3_native_skip_shadows = true`), o público
+  ao fundo aparecia como grandes cartões retangulares opacos com figuras repetidas/empilhadas cobrindo parte
+  do palco (observado desde outubro de 2026).
+- **Causa raiz:** O GH3 renderiza o público distante em 6 texturas impostor dinâmicas de `256×512`
+  (`0x080F6000`–`0x08448000`, `k_8_8_8_8`, mips `0..3`), limpando `Cb0p320`/`Db128p320` antes de cada
+  personagem via draw full-screen no alias 4× MSAA **`Cb0p160a2` + `Db128p160a2`** (`base_tiles = 0`,
+  `pitch = 160` com `msaa_as_samples = false`). O filtro antigo de `gh3_native_skip_shadows`
+  (`c0->key.base_tiles == 0 && c0->key.pitch == 160`) nunca filtrava os shadow maps reais — que são
+  depth-only sem `c0` (`Db0p1040` `1024×1024` e `Db0p560` `512×512`) — e pulava os 6 `Clear()` dos
+  impostores, deixando alfa opaco, Z obsoleto e restos dos passes de mipmap (`h=256/128/64`) acumulados.
+  Em paralelo, no cap de altura T24 (`CreateOrGetRenderTarget` e `BuildDrawSetup`), a busca `render_targets.find(full_key)`
+  do alvo 1× a partir de um alias 4× esquecia de dobrar `full_key.pitch`, mantendo os clears/blits de alias
+  em `1024 → 2048` linhas em vez de `known_1x_height`.
+- **Ação:**
+  - Remover o filtro `c0->key.base_tiles == 0 && c0->key.pitch == 160` em `src/native/native_renderer.cpp`
+    (restringindo `gh3_native_skip_shadows` aos casters depth-only `pitch == 1040 || pitch == 560` sem
+    `alias_msaa`) e definir `gh3_native_skip_shadows = false` em `switch/gh3.toml` (mantendo sombras reais
+    ativas como no PERF PASS de referência).
+  - Adicionar `edram::FullPitchForAlias(alias_pitch, alias_msaa)` em `src/native/native_edram_samples.h`,
+    corrigir os dois lookups T24 (incluindo alvos depth-only e invalidando `rt_generation` ao crescer
+    `known_1x_height`) e limitar `SyncAliasTarget` a `known_1x_height` (blits dos impostores
+    `320×2048 → 320×512`, shadow 1 `1040×2048 → 1040×1024`, shadow 2 `560×2048 → 560×512`, reserva do
+    clear principal `640×1024 → 640×368`).
+- **Validação no Switch físico (`1785 / 614,4 / 1600 MHz`, 720p):** público limpo em Backyard Bash e
+  Mitch's Moose Lounge sem cartões anômalos, preservando 30 FPS nominais (`29,760` novos/s em *Hit Me With
+  Your Best Shot*, `29,401` em *Talk Dirty to Me*, `30,006` com `0` `no_resolve` e `100% FC` na Custom Song
+  *Switch Test Riff*; GPU `p50 = 18,5 ms / max = 19,9 ms` em Backyard Bash e `13,8–16,5 ms` em Mitch's Moose
+  Lounge; `0` slow frames; `46,6 °C` SoC pico).
+
+

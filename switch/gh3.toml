@@ -44,11 +44,11 @@ gh3_native_zcull = false
 # Pula a espera de vblank de um frame atrasado. Medido no Switch: sem ganho (os frames lentos do GH3
 # são 50-78 ms arbitrários, trabalho do próprio jogo, não múltiplos do tick de 16,7 ms). Fica desligado.
 gh3_vblank_late_no_wait = false
-# Modo desempenho: pula os passes do mapa de sombra e do bloom (src/native/native_renderer.cpp).
-# Medido no Switch (2026-10-18, clocks de fábrica): FPS mediano 34 -> 45, quadros >50 ms por 10 s
-# 46-108 -> 8; o jogo é limitado pela GPU. Sem o bloom some também o esbranquiçado da cena (o brilho
-# excessivo do T9 era o bloom). false volta os dois efeitos.
-gh3_native_skip_shadows = true
+# Modo desempenho: pula o passe de bloom (src/native/native_renderer.cpp). Sem o bloom some também
+# o esbranquiçado da cena (o brilho excessivo do T9 era o bloom). Sombras reais (depth-only
+# 1024x1024 e 512x512) permanecem ativas como no PERF PASS de referência; o filtro antigo de
+# skip_shadows (c0 base 0 pitch 160) pulava na verdade o Clear() dos 6 impostores da plateia.
+gh3_native_skip_shadows = false
 gh3_native_skip_bloom = true
 # Cena 3D abaixo da resolução da HUD (src/native/native_scene_scale.h). 1.0 desliga. Medido no Switch
 # (2026-10-23, portátil 460,8 MHz): a 0.65 a GPU foi a ~23 ms por quadro contra 13,5 ms a 1.0 — a cena fica

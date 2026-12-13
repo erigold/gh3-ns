@@ -14,6 +14,10 @@ int main(int argc, char** argv) {
     std::printf("%u\n", AliasHeight(std::atoi(argv[2]), std::atoi(argv[3])));
     return 0;
   }
+  if (!std::strcmp(argv[1], "p")) {
+    std::printf("%u\n", FullPitchForAlias(std::atoi(argv[2]), std::atoi(argv[3])));
+    return 0;
+  }
   uint32_t pitch = std::atoi(argv[1]), msaa = std::atoi(argv[2]);
   bool as_samples = argv[3][0] == '1', host_msaa = argv[4][0] == '1';
   Surface s = HostSurface(pitch, msaa, as_samples, host_msaa);
@@ -108,3 +112,22 @@ def test_alias_blit_2x_only_doubles_height_and_1x_has_nothing_to_alias(tmp_path)
     assert alias_blit(exe, M1X, 1280, 400, 1280, 720)[0] == 0
     # destino mais estreito que a fonte escalada: corta a largura
     assert alias_blit(exe, M4X, 640, 400, 1000, 720) == [1, 500, 360, 1000, 720]
+
+
+def full_pitch(exe, alias_pitch, alias_msaa):
+    return int(subprocess.run([str(exe), "p", str(alias_pitch), str(alias_msaa)], capture_output=True,
+                              text=True, check=True).stdout.strip())
+
+
+def test_full_pitch_for_alias_restores_1x_target_pitch(tmp_path):
+    # T24: lookup do alvo 1x a partir do alias 4x dobra o pitch (impostores 160->320, palco 640->1280,
+    # mapas de sombra 520->1040 e 280->560); alias 2x mantem o pitch horizontal.
+    exe = build(tmp_path)
+    assert full_pitch(exe, 160, M4X) == 320
+    assert full_pitch(exe, 640, M4X) == 1280
+    assert full_pitch(exe, 520, M4X) == 1040
+    assert full_pitch(exe, 280, M4X) == 560
+    assert full_pitch(exe, 1280, M2X) == 1280
+    assert full_pitch(exe, 320, M1X) == 320
+    # Blit do clear de impostor 256x512 (pitch 320, altura util 512) a partir do alias 160x256
+    assert alias_blit(exe, M4X, 160, 1024, 320, 512) == [1, 160, 256, 320, 512]

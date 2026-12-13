@@ -13,7 +13,7 @@ This repository is a fork of [Guillerme Manhaes's original gh3-nx port](https://
 - First-run cold-cache gameplay (0 KiB initial cache) completes a full song in Backyard Bash with the highway and notes visible from the start, zero SD I/O stalls on the render ring thread, and all three cache layers (`0x107` pipeline manifest, NVK driver cache, and optimized SPIR-V modules) persisted automatically for subsequent launches.
 - **Custom Songs** are supported and verified end to end on physical Nintendo Switch using the original GH3 DLC engine: drop independent unpacked Xbox 360 GH3 DLC song folders into the Switch user data directory with no NRO recompile required.
 - The native renderer and the emulated Xenos backend are available on macOS. Use windowed mode for host tests. Resizing can stall the MoltenVK drawable.
-- The Switch performance configuration skips the shadow-map and bloom passes. Physical guitar tilt remains unverified.
+- The Switch performance configuration skips the bloom pass while preserving real depth-only shadow maps and properly cleared dynamic 256×512 crowd impostors (fixing the prior `gh3_native_skip_shadows` filter that skipped the crowd impostor alias clears, alongside the T24 4× alias height cap fix). Physical guitar tilt remains unverified.
 
 ## Switch performance checkpoint
 

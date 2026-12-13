@@ -54,16 +54,19 @@ def test_renderer_aliases_one_sample_msaa_surfaces_onto_the_1x_target():
     assert "alias_msaa = AliasMsaa(" in src
 
 
-def test_switch_performance_mode_skips_shadow_and_bloom_passes():
-    # Medido no Switch: limitado pela GPU; sem sombra e bloom, FPS 34 -> 45 e o branco do T9 some.
+def test_switch_performance_mode_skips_bloom_and_never_skips_crowd_impostor_clear():
+    # c0 base 0 pitch 160 (Cb0p160a2) é o Clear() 4x-alias dos 6 impostores da plateia 256x512;
+    # skip_shadows só pode atuar sobre os mapas de sombra depth-only reais (pitch 1040/560, sem c0).
     src = (ROOT / "src/native/native_renderer.cpp").read_text()
-    assert re.search(r"gh3_native_skip_shadows\).*base_tiles == 0 && c0->key\.pitch == 160", src)
+    assert not re.search(r"gh3_native_skip_shadows\).*c0->key\.pitch == 160", src)
+    assert re.search(r"gh3_native_skip_shadows\).*d->key\.base_tiles == 0 && !d->key\.alias_msaa", src)
     assert re.search(r"gh3_native_skip_bloom\).*base_tiles == 1440 && c0->key\.pitch == 320", src)
-    # padrão desligado no código (Mac e testes de paridade), ligado só no pacote do Switch
+    assert src.count("edram::FullPitchForAlias(") >= 2
+    # padrão desligado no código (Mac e testes de paridade); no Switch só bloom fica desligado
     assert 'REXCVAR_DEFINE_BOOL(gh3_native_skip_shadows, false' in src
     assert 'REXCVAR_DEFINE_BOOL(gh3_native_skip_bloom, false' in src
     toml = (ROOT / "switch/gh3.toml").read_text()
-    assert re.search(r"^gh3_native_skip_shadows = true$", toml, re.M)
+    assert re.search(r"^gh3_native_skip_shadows = false$", toml, re.M)
     assert re.search(r"^gh3_native_skip_bloom = true$", toml, re.M)
 
 
