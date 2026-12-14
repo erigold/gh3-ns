@@ -76,6 +76,12 @@ tools/gh3_convert.py, tools/gh3_converter/ e tools/web_converter/
 O pacote do SD (tools/make_sd_package.sh) é só para uso pessoal: o NRO contém a
 tradução do executável do jogo (generated/) e não pode ser publicado.
 
+tools/build_runtime_sdk.py, tools/build_user_nro.py e src/guest_abi.h
+  O Runtime SDK separa os objetos do port, do ReXGlue e do Mesa/NVK das
+  funções recompiladas do jogo. O manifesto registra as origens, a ABI e
+  o SHA-256 de cada arquivo. LICENSES.txt e DISTRIBUTION.md acompanham o
+  SDK local. O código guest e o NRO são gerados localmente a partir do dump.
+
 Dependências obtidas durante o build
   ReXGlue SDK usa BSD-3-Clause. A árvore Mesa/NVK contém componentes sob
   licenças permissivas, predominantemente MIT. libnx e switch-tools usam ISC.

@@ -12,6 +12,58 @@ set(GH3_PGO "" CACHE STRING
 set(GH3_PGO_DIR "${CMAKE_SOURCE_DIR}/out/pgo" CACHE PATH "Pasta dos .gcda do PGO")
 set(GH3_GENERATED_DIR "${CMAKE_SOURCE_DIR}/generated/default" CACHE PATH
     "Código traduzido localmente do default.xex do próprio disco")
+option(GH3_SWITCH_JOB_WAITS "Usar esperas e notificações dos trabalhos do guest no Switch" OFF)
+option(GH3_RUNTIME_OPEN_ONLY
+    "Compilar apenas o alvo open-source gh3_runtime_open (sem generated/ nem extracted/)" OFF)
+
+if(GH3_RUNTIME_OPEN_ONLY)
+    add_subdirectory("${REXSDK_DIR}" rexglue-sdk)
+    add_library(gh3_runtime_open STATIC
+        src/main.cpp
+        src/custom_songs.cpp
+        src/switch_audio_probe.cpp
+        src/switch_pcm_credits.cpp
+        src/native/gh3_native_system.cpp
+        src/native/native_renderer.cpp
+        src/native/native_textures.cpp
+        src/native/native_geometry_shaders.cpp
+        "${REXSDK_DIR}/src/ui/windowed_app_main_switch.cpp"
+        "${REXSDK_DIR}/src/ui/rex_app.cpp"
+        $<TARGET_OBJECTS:rexglue_switch_startup>)
+    if(GH3_SWITCH_JOB_WAITS)
+        target_sources(gh3_runtime_open PRIVATE src/switch_job_waits.cpp)
+        target_compile_definitions(gh3_runtime_open PRIVATE GH3_SWITCH_JOB_WAITS=1)
+    endif()
+    target_compile_definitions(gh3_runtime_open PRIVATE
+        GH3_NATIVE_RENDERER=1
+        GH3_RUNTIME_OPEN_ONLY=1
+        REX_HAS_VULKAN=1
+        SPDLOG_COMPILED_LIB
+        SPDLOG_FMT_EXTERNAL
+        REXGLUE_BUILD_CONFIG="$<CONFIG>")
+    target_compile_features(gh3_runtime_open PRIVATE cxx_std_23)
+    target_include_directories(gh3_runtime_open PRIVATE
+        "${CMAKE_SOURCE_DIR}"
+        "${CMAKE_SOURCE_DIR}/src"
+        "${REXSDK_DIR}/include"
+        "${CMAKE_BINARY_DIR}/rexglue-sdk/include"
+        "${REXSDK_DIR}/thirdparty/imgui"
+        "${REXSDK_DIR}/src/graphics"
+        "${REXSDK_DIR}/src/ui/shaders/vulkan_spirv"
+        "${REXSDK_DIR}/thirdparty/glslang"
+        "${REXSDK_DIR}/thirdparty/spirv-headers/include"
+        "${REXSDK_DIR}/thirdparty/simde"
+        "${REXSDK_DIR}/thirdparty/simde/simde"
+        "${REXSDK_DIR}/thirdparty/fmt/include"
+        "${REXSDK_DIR}/thirdparty/spdlog/include"
+        "${REXSDK_DIR}/thirdparty/vulkan-headers/include"
+        "${REXSDK_DIR}/thirdparty/vulkan-memory-allocator/include")
+    target_include_directories(gh3_runtime_open SYSTEM PRIVATE
+        "${REXSDK_DIR}/thirdparty/spirv-tools/include"
+        "${REXSDK_DIR}/thirdparty/tomlplusplus/include")
+    return()
+endif()
+
 if(NOT EXISTS "${GH3_GENERATED_DIR}/sources.cmake" OR
    NOT EXISTS "${GH3_GENERATED_DIR}/gh3_pch.h" OR
    NOT EXISTS "${GH3_GENERATED_DIR}/gh3_init.h")
@@ -24,7 +76,6 @@ include("${GH3_GENERATED_DIR}/sources.cmake")
 if(NOT GENERATED_SOURCES)
     message(FATAL_ERROR "generated/default/sources.cmake não lista nenhuma unidade de tradução")
 endif()
-option(GH3_SWITCH_JOB_WAITS "Usar esperas e notificações dos trabalhos do guest no Switch" OFF)
 if(GH3_SWITCH_JOB_WAITS)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     set(_gh3_job_waits_output "${CMAKE_CURRENT_BINARY_DIR}/guest-job-waits")

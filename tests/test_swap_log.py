@@ -99,5 +99,6 @@ def test_renderer_wires_the_swap_log_cvar():
     import pathlib
     src = pathlib.Path("src/native/native_renderer.cpp").read_text()
     assert 'REXCVAR_DEFINE_BOOL(gh3_native_swap_log, false' in src
-    assert "if (REXCVAR_GET(gh3_native_swap_log))" in src
-    assert 'REXLOG_INFO("[native] {}", swap_log::Format(entry))' in src
+    swap_block = src.split("if (REXCVAR_GET(gh3_native_swap_log)) {", 1)[1].split("\n  }", 1)[0]
+    assert 'REXLOG_INFO("[native] {} fresh:{} accepted:{} tick_ns:{}' in swap_block
+    assert 'swap_log::Format(entry), unsigned(fresh), unsigned(accepted), tick_ns' in swap_block

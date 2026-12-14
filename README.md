@@ -84,6 +84,19 @@ log_flush_interval = 8
 
 The repo's generic icon is sufficient for packaging. You can generate a local icon from your own dump with `python3 tools/make_icon.py`. Docker's devkitA64 image tag and package repositories can change. Keep the toolchain image ID and input hashes with any measurements you want to reproduce byte for byte.
 
+### Build an NRO from a local Runtime SDK
+
+`tools/build_user_nro.py` validates the original `default.xex`, generates and compiles the guest from scratch, and links it with the game-free Runtime SDK. The builder uses ReXGlue on the host and devkitA64 in Docker by default. The NRO and SD directory are local outputs. Copy your own game files into the SD directory when installing.
+
+```bash
+python3 tools/build_user_nro.py \
+  --xex extracted/default.xex \
+  --runtime-sdk /path/to/local/gh3-runtime-sdk.tar.gz \
+  --out out/user-nro-clean
+```
+
+See the [Phase 5.2 build record](docs/sessions/2026-12-13-game-builder.md) for the SDK boundary, toolchain, build metrics, and Switch results. The Runtime SDK remains a local build input.
+
 ## Install on Switch
 
 Add your original game files to the local package, then copy the `gh3-nx` directory to `sdmc:/switch/`.
