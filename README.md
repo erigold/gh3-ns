@@ -110,6 +110,23 @@ python3 tools/build_user_nro.py \
 
 The builder verifies the SDK's GCC version, Switch ABI and libnx linker specs. The physical Switch ABBA comparison at Backyard Bash found no systematic regression attributable to the native builder. Intervals over 50 ms occurred in both builds. See the [native build and distribution notes](docs/sessions/2026-12-14-native-game-builder.md) for the toolchain pins, input hashes and performance measurements.
 
+### Prepare a portable macOS ARM64 environment
+
+The bootstrap command obtains the pinned Python, CMake, Ninja and GNU Make in the user cache. The pinned Make binary requires macOS 26 or newer. Supply authorized archives of devkitA64 15.2.0 with its Switch sysroot and tools, and the project's patched ReXGlue. The Runtime SDK and original XEX remain local inputs.
+
+```bash
+tools/bootstrap_game_builder.sh pin-local \
+  --devkitpro /path/to/devkitpro-macos-arm64.tar.gz \
+  --rexglue /path/to/rexglue-macos-arm64.tar.gz \
+  --out out/builder-local-lock.json
+tools/bootstrap_game_builder.sh --local-lock out/builder-local-lock.json build -- \
+  --xex extracted/default.xex \
+  --runtime-sdk /path/to/local/gh3-runtime-sdk.tar.gz \
+  --out out/user-nro-portable
+```
+
+Use short paths without spaces for the toolchain cache and build output. The GCC 15.2 LTO makefile can split paths with spaces. The input XEX path can contain spaces and accented characters. See the [portable builder record](docs/sessions/2026-12-14-portable-game-builder.md) for archive layouts, offline recovery and the Windows x64 status.
+
 ## Install on Switch
 
 Add your original game files to the local package, then copy the `gh3-nx` directory to `sdmc:/switch/`.

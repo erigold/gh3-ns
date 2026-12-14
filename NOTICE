@@ -95,6 +95,14 @@ Dependências obtidas durante o build
   Os scripts obtêm essas dependências das respectivas origens. Consulte as
   licenças próprias de cada árvore pelos detalhes e avisos aplicáveis.
 
+Ambiente portátil do Game Builder
+  O catálogo aponta para Python Build Standalone (Astral/CPython), CMake
+  (Kitware), Ninja e o GNU Make publicado pelo Homebrew. Os arquivos são
+  obtidos dos fornecedores e mantêm os avisos de licença das distribuições.
+  Os arquivos locais de devkitPro, ReXGlue e Runtime SDK seguem as condições
+  dos componentes incorporados. O inventário e as referências estão em
+  docs/sessions/2026-12-14-portable-game-builder.md.
+
 O texto da GPL-3.0 está em LICENSE.
 
 Este repositório não distribui imagem de disco, executável original nem arquivos

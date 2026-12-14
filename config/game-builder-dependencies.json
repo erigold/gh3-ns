@@ -1,0 +1,146 @@
+{
+  "schema_version": 1,
+  "profiles": {
+    "darwin-arm64": {
+      "archives": {
+        "python": {
+          "version": "3.13.18+20261211",
+          "filename": "cpython-3.13.18+20261211-aarch64-apple-darwin-install_only.tar.gz",
+          "size": 23069637,
+          "sha256": "137a78fae17e63f1e099bb4efb721bcdd71325ad56bb2d548611a641e794f26f",
+          "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.13.18%2B20261211-aarch64-apple-darwin-install_only.tar.gz",
+          "executable": "python/bin/python3",
+          "version_args": [
+            "--version"
+          ],
+          "version_prefix": "Python 3.13.18"
+        },
+        "cmake": {
+          "version": "4.4.5",
+          "filename": "cmake-4.4.5-macos-universal.tar.gz",
+          "size": 89451542,
+          "sha256": "679e77a96b9ef9484cc6c1445255fc4f84206b48a65420efbedf16bdab55fbff",
+          "url": "https://github.com/Kitware/CMake/releases/download/v4.4.5/cmake-4.4.5-macos-universal.tar.gz",
+          "executable": "cmake-4.4.5-macos-universal/CMake.app/Contents/bin/cmake",
+          "version_args": [
+            "--version"
+          ],
+          "version_prefix": "cmake version 4.4.5",
+          "signature": {
+            "type": "apple-code-signing",
+            "path": "cmake-4.4.5-macos-universal/CMake.app",
+            "identity": "W38PE5Y733"
+          }
+        },
+        "ninja": {
+          "version": "1.13.2",
+          "filename": "ninja-mac.zip",
+          "size": 314051,
+          "sha256": "c99048673aa765960a99cf10c6ddb9f1fad506099ff0a0e137ad8960a88f321b",
+          "url": "https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-mac.zip",
+          "executable": "ninja",
+          "version_args": [
+            "--version"
+          ],
+          "version_prefix": "1.13.2"
+        },
+        "make": {
+          "version": "4.4.1",
+          "filename": "make-4.4.1-arm64_tahoe.bottle.tar.gz",
+          "size": 430188,
+          "sha256": "c46713c2347b3af91fc3fb41f215f26341fec6df4687af080e55d921858f06d5",
+          "url": "https://ghcr.io/v2/homebrew/core/make/blobs/sha256:c46713c2347b3af91fc3fb41f215f26341fec6df4687af080e55d921858f06d5",
+          "executable": "make/4.4.1/libexec/gnubin/make",
+          "version_args": [
+            "--version"
+          ],
+          "version_prefix": "GNU Make 4.4.1",
+          "registry": "ghcr-anonymous"
+        }
+      },
+      "local": {
+        "devkitpro": {
+          "version": "15.2.0",
+          "executable": "devkitpro/devkitA64/bin/aarch64-none-elf-g++",
+          "version_args": [
+            "-dumpfullversion",
+            "-dumpversion"
+          ],
+          "version_prefix": "15.2.0"
+        },
+        "rexglue": {
+          "version": "0.10.0+project8",
+          "executable": "rexglue/bin/rexglue",
+          "version_args": [
+            "--version"
+          ],
+          "version_prefix": "0.10.0"
+        }
+      }
+    },
+    "windows-x64": {
+      "archives": {
+        "python": {
+          "version": "3.13.18+20261211",
+          "filename": "cpython-3.13.18+20261211-x86_64-pc-windows-msvc-install_only.tar.gz",
+          "size": 48601828,
+          "sha256": "b2beeb6595d743546592a04c476f80b0f840073c04f281993b07499f7c80fa9e",
+          "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.13.18%2B20261211-x86_64-pc-windows-msvc-install_only.tar.gz",
+          "executable": "python/python.exe",
+          "version_args": [
+            "--version"
+          ],
+          "version_prefix": "Python 3.13.18"
+        },
+        "cmake": {
+          "version": "4.4.5",
+          "filename": "cmake-4.4.5-windows-x86_64.zip",
+          "size": 54412232,
+          "sha256": "326c826486d46a23cf9d5a1c9ee3a567d427bdd02c4a34071937a2a675cff004",
+          "url": "https://github.com/Kitware/CMake/releases/download/v4.4.5/cmake-4.4.5-windows-x86_64.zip",
+          "executable": "cmake-4.4.5-windows-x86_64/bin/cmake.exe",
+          "version_args": [
+            "--version"
+          ],
+          "version_prefix": "cmake version 4.4.5",
+          "signature": {
+            "type": "authenticode",
+            "path": "cmake-4.4.5-windows-x86_64/bin/cmake.exe",
+            "identity": "Kitware"
+          }
+        },
+        "ninja": {
+          "version": "1.13.2",
+          "filename": "ninja-win.zip",
+          "size": 291570,
+          "sha256": "07fc8261b42b20e71d1720b39068c2e14ffcee6396b76fb7a795fb460b78dc65",
+          "url": "https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-win.zip",
+          "executable": "ninja.exe",
+          "version_args": [
+            "--version"
+          ],
+          "version_prefix": "1.13.2"
+        }
+      },
+      "local": {
+        "devkitpro": {
+          "version": "15.2.0",
+          "executable": "devkitpro/devkitA64/bin/aarch64-none-elf-g++.exe",
+          "version_args": [
+            "-dumpfullversion",
+            "-dumpversion"
+          ],
+          "version_prefix": "15.2.0"
+        },
+        "rexglue": {
+          "version": "0.10.0+project8",
+          "executable": "rexglue/bin/rexglue.exe",
+          "version_args": [
+            "--version"
+          ],
+          "version_prefix": "0.10.0"
+        }
+      }
+    }
+  }
+}
