@@ -97,6 +97,19 @@ python3 tools/build_user_nro.py \
 
 See the [Phase 5.2 build record](docs/sessions/2026-12-13-game-builder.md) for the SDK boundary, toolchain, build metrics, and Switch results. The Runtime SDK remains a local build input.
 
+On macOS arm64, use Python 3.12+, CMake, Ninja, a native patched ReXGlue executable and a devkitPro prefix matching the Runtime SDK. The prefix needs devkitA64, libnx, switch-tools, `switch-libexpat`, `switch-zlib` and `switch-libzstd`.
+
+```bash
+python3 tools/build_user_nro.py \
+  --native-toolchain --devkitpro /path/to/devkitpro \
+  --rexglue /path/to/native/rexglue \
+  --xex extracted/default.xex \
+  --runtime-sdk /path/to/local/gh3-runtime-sdk.tar.gz \
+  --out out/user-nro-native
+```
+
+The builder verifies the SDK's GCC version, Switch ABI and libnx linker specs. The physical Switch ABBA comparison at Backyard Bash found no systematic regression attributable to the native builder. Intervals over 50 ms occurred in both builds. See the [native build and distribution notes](docs/sessions/2026-12-14-native-game-builder.md) for the toolchain pins, input hashes and performance measurements.
+
 ## Install on Switch
 
 Add your original game files to the local package, then copy the `gh3-nx` directory to `sdmc:/switch/`.

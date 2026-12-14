@@ -8,9 +8,9 @@ Inputs:
 
 Pipeline (never touches DATA/ and never reuses pre-existing generated/ or guest objects):
   1. Validate default.xex SHA-256, size, and XEX2 header against supported_dumps.json.
-  2. Verify Runtime SDK manifest and Docker toolchain ABI match.
-  3. Run ReXGlue codegen from scratch (+ split_register.py + llamadas_diretas.py).
-  4. Compile all guest units (gh3_recomp + 10 Switch job-wait units) from scratch in Docker.
+  2. Verify Runtime SDK manifest and toolchain ABI.
+  3. Run ReXGlue codegen from scratch and split the registration unit.
+  4. Compile all guest units from scratch (Docker by default, macOS arm64 with --native-toolchain).
   5. Link guest objects against the prebuilt Runtime SDK and package gh3.nro.
   6. Run check_nro.py and section-level NRO inspection (plus optional reference comparison).
   7. Assemble ready-to-copy SD card layout (gh3.nro, gh3.toml, LICENSES.txt, game/).
@@ -19,13 +19,14 @@ Pipeline (never touches DATA/ and never reuses pre-existing generated/ or guest 
 from __future__ import annotations
 
 import argparse
-import glob
 import hashlib
 import json
 import os
+import platform
 import resource
 import shlex
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -36,6 +37,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+PORTLIBS = ("libexpat.a", "libz.a", "libzstd.a")
+PORTLIB_LICENSE_DIR = ROOT / "docs" / "licenses" / "switch-portlibs"
 
 
 def sha256_file(path: Path) -> str:
@@ -55,6 +58,147 @@ def dir_size_bytes(path: Path) -> int:
             except OSError:
                 pass
     return total
+
+
+def file_identity(path: Path) -> dict:
+    return {"bytes": path.stat().st_size, "sha256": sha256_file(path)}
+
+
+def check_native_gcc_version(actual: str, required: str, sdk_dir: Path, *, experimental: bool) -> bool:
+    if actual == required:
+        return False
+    if not experimental:
+        raise ValueError(f"Runtime SDK requires GCC {required}; native devkitA64 has {actual}")
+    for archive in sorted((sdk_dir / "lib").rglob("*.a")):
+        if b".gnu.lto_" in archive.read_bytes():
+            raise ValueError(f"Cannot use GCC {actual} with GCC {required} LTO objects in {archive.name}")
+    return True
+
+
+def require_arm64_executable(path: Path) -> None:
+    if not path.is_file() or not os.access(path, os.X_OK):
+        raise FileNotFoundError(f"Missing executable: {path}")
+    description = subprocess.check_output(["/usr/bin/file", "-b", str(path.resolve())], text=True)
+    if "Mach-O" not in description or "arm64" not in description:
+        raise ValueError(f"Expected a native macOS arm64 executable: {path} ({description.strip()})")
+
+
+def probe_native_toolchain(
+    devkitpro: Path, rexglue: Path, sdk_dir: Path, manifest: dict, env: dict, *, experimental: bool,
+) -> dict:
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        raise ValueError("--native-toolchain requires a native macOS arm64 Python process")
+    prefix = devkitpro / "devkitA64" / "bin"
+    gxx = prefix / "aarch64-none-elf-g++"
+    ld = prefix / "aarch64-none-elf-ld"
+    executables = {
+        "gcc": prefix / "aarch64-none-elf-gcc",
+        "g++": gxx,
+        "ld": ld,
+        "strip": prefix / "aarch64-none-elf-strip",
+        "nacptool": devkitpro / "tools" / "bin" / "nacptool",
+        "elf2nro": devkitpro / "tools" / "bin" / "elf2nro",
+        "rexglue": rexglue,
+    }
+    for executable in executables.values():
+        require_arm64_executable(executable)
+
+    def output(exe: Path, *args: str) -> str:
+        return subprocess.check_output([str(exe), *args], env=env, text=True).strip()
+
+    target = output(gxx, "-dumpmachine")
+    if target != manifest["abi"]["target_triple"]:
+        raise ValueError(f"Native devkitA64 target {target} does not match Runtime SDK")
+    actual = output(gxx, "-dumpfullversion", "-dumpversion")
+    required = manifest["abi"]["gcc_lto_exact_version_required"]
+    is_experimental = check_native_gcc_version(actual, required, sdk_dir, experimental=experimental)
+    specs = devkitpro / "libnx" / "switch.specs"
+    expected_specs = manifest["toolchain"].get("libnx_specs_sha256")
+    if expected_specs and sha256_file(specs) != expected_specs:
+        raise ValueError("libnx switch.specs differs from the Runtime SDK toolchain")
+    lib_dir = devkitpro / "portlibs" / "switch" / "lib"
+    libs = {f"portlibs/{name}": lib_dir / name for name in PORTLIBS}
+    libs["libnx/libnx.a"] = devkitpro / "libnx" / "lib" / "libnx.a"
+    for name, archive in libs.items():
+        if not archive.is_file():
+            raise FileNotFoundError(f"Missing Switch library {name}: {archive}")
+    probe = subprocess.run(
+        [
+            str(gxx), *shlex.split(manifest["abi"]["cpu_flags"]), "-fPIE", "-ftls-model=local-exec",
+            "-flto=1", "-fno-fat-lto-objects", f"-specs={specs}",
+            "-Wl,--no-relax,--gc-sections,--allow-multiple-definition",
+            f"-Wl,--section-ordering-file,{sdk_dir / 'config' / 'orden_funciones.ld'}",
+            f"-L{devkitpro / 'libnx' / 'lib'}", "-x", "c++", "-", "-x", "none", "-lnx",
+            "-o", str(Path(env["TMPDIR"]) / "abi-probe.elf"),
+        ],
+        input="#include <string>\nthread_local int counter;\n"
+              "int main() { return std::to_string(++counter).size(); }\n",
+        env=env, text=True, capture_output=True,
+    )
+    if probe.returncode:
+        raise ValueError(f"Native devkitA64 failed the Switch C++/TLS/LTO link probe:\n{probe.stderr.strip()}")
+    return {
+        "gcc_version": actual,
+        "experimental": is_experimental,
+        "target": target,
+        "ld_version": output(ld, "--version").splitlines()[0],
+        "cmake_version": output(Path("cmake"), "--version").splitlines()[0],
+        "ninja_version": output(Path("ninja"), "--version"),
+        "libnx_specs_sha256": sha256_file(specs),
+        "devkitpro_bytes": dir_size_bytes(devkitpro),
+        "dependencies": {name: file_identity(path) for name, path in (executables | libs).items()},
+    }
+
+
+def process_tree_rss(pid: int) -> int:
+    children: dict[int, list[int]] = {}
+    resident_bytes: dict[int, int] = {}
+    rows = subprocess.check_output(["/bin/ps", "-axo", "pid=,ppid=,rss="], text=True)
+    for row in rows.splitlines():
+        child, parent, rss = map(int, row.split())
+        children.setdefault(parent, []).append(child)
+        resident_bytes[child] = rss * 1024
+    todo = [pid]
+    rss = 0
+    while todo:
+        current = todo.pop()
+        rss += resident_bytes.get(current, 0)
+        todo.extend(children.get(current, ()))
+    return rss
+
+
+def run_native_step(commands: list[list[str]], env: dict, workdir: Path, name: str) -> dict:
+    """Measure wall time, sampled process-tree RSS and logical workspace size."""
+    log_path = workdir / f"{name}.log"
+    peak_ram = 0
+    peak_disk = dir_size_bytes(workdir)
+    start = time.monotonic()
+    with log_path.open("w", encoding="utf-8") as log:
+        for cmd in commands:
+            with subprocess.Popen(
+                cmd, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+            ) as proc:
+                try:
+                    while proc.poll() is None:
+                        peak_ram = max(peak_ram, process_tree_rss(proc.pid))
+                        peak_disk = max(peak_disk, dir_size_bytes(workdir))
+                        try:
+                            proc.wait(timeout=0.5)
+                        except subprocess.TimeoutExpired:
+                            continue
+                except BaseException:
+                    if proc.poll() is None:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    raise
+            if proc.returncode:
+                tail = "\n".join(log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-35:])
+                raise RuntimeError(f"Native {name} failed (exit {proc.returncode}):\n{tail}")
+    return {
+        "elapsed_seconds": round(time.monotonic() - start, 3),
+        "process_tree_peak_rss_bytes": peak_ram,
+        "process_tree_peak_rss_mib": round(peak_ram / (1024 * 1024), 2),
+        "workspace_peak_bytes": max(peak_disk, dir_size_bytes(workdir)),
+    }
 
 
 def inspect_nro(path: Path) -> dict:
@@ -142,14 +286,15 @@ def compare_nros(built_path: Path, ref_path: Path) -> dict:
 
 
 def resolve_rexglue(explicit: Path | None) -> Path:
-    candidates = []
     if explicit:
-        candidates.append(explicit)
-    candidates.extend([
+        if not explicit.is_file() or not os.access(explicit, os.X_OK):
+            raise FileNotFoundError(f"ReXGlue executable not found: {explicit}")
+        return explicit.resolve()
+    candidates = [
         ROOT / "out" / "sdk-install-local" / "bin" / "rexglue",
         ROOT / "out" / "sdk-install" / "bin" / "rexglue",
         ROOT / "tools" / "rexglue" / "mac-arm64" / "bin" / "rexglue",
-    ])
+    ]
     which_rg = shutil.which("rexglue")
     if which_rg:
         candidates.append(Path(which_rg))
@@ -201,14 +346,24 @@ def extract_or_use_sdk(sdk_arg: Path, workdir: Path) -> tuple[Path, dict]:
     if not manifest_path.is_file():
         raise FileNotFoundError(f"Runtime SDK missing manifest.json: {sdk_dir}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("schema_version") != 1:
+        raise ValueError(f"Unsupported Runtime SDK manifest schema version: {manifest.get('schema_version')}")
+    abi_version = manifest.get("abi", {}).get("abi_version")
+    if abi_version != 1:
+        raise ValueError(f"Unsupported Runtime SDK ABI version: {abi_version}")
 
     manifest_map = {e["path"]: e for e in manifest["files"]}
-    for rel in ("lib/libgh3_runtime_open.a", "lib/sdk/librexruntime.a", "lib/nvk/libvulkan.a"):
-        p = sdk_dir / rel
-        if not p.is_file():
-            raise FileNotFoundError(f"Runtime SDK missing required library: {rel}")
+    for rel in (
+        "lib/libgh3_runtime_open.a", "lib/sdk/librexruntime.a", "lib/nvk/libvulkan.a",
+        "tools/CMakeLists.txt", "tools/check_nro.py", "tools/split_register.py",
+        "cmake/switch-rexglue-gcc.cmake", "config/gh3_functions.toml", "config/gh3_manifest.toml",
+        "config/supported_dumps.json", "config/gh3.toml", "config/icon.jpg",
+        "config/orden_funciones.ld", "LICENSES.txt",
+    ):
         if rel not in manifest_map:
             raise ValueError(f"Runtime SDK manifest is missing {rel}")
+    if manifest["abi"]["switch_job_waits"] and "tools/prepare_switch_job_waits.py" not in manifest_map:
+        raise ValueError("Runtime SDK manifest is missing tools/prepare_switch_job_waits.py")
     for rel, entry in manifest_map.items():
         p = sdk_dir / rel
         if not p.resolve().is_relative_to(sdk_dir) or not p.is_file():
@@ -287,6 +442,19 @@ Built NRO SHA-256: {nro_sha}
     )
 
 
+def package_sd(out: Path, nro: Path, sdk: Path, xex_sha: str, nro_sha: str) -> Path:
+    package = out / "sd" / "switch" / "gh3-nx"
+    (package / "game").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(nro, package / "gh3-nx.nro")
+    shutil.copy2(sdk / "config" / "gh3.toml", package / "gh3.toml")
+    license_text = (sdk / "LICENSES.txt").read_text(encoding="utf-8")
+    for path in sorted(PORTLIB_LICENSE_DIR.glob("*.txt")):
+        license_text += f"\n\n=== {path.stem} ===\n\n" + path.read_text(encoding="utf-8")
+    (package / "LICENSES.txt").write_text(license_text, encoding="utf-8")
+    write_install_readme(package / "README-INSTALL.txt", xex_sha, nro_sha)
+    return package
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build gh3.nro from a clean default.xex + Runtime SDK")
     parser.add_argument("--xex", type=Path, required=True, help="Path to user's original default.xex")
@@ -294,6 +462,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, required=True, help="Output directory")
     parser.add_argument("--rexglue", type=Path, default=None, help="Path to rexglue codegen executable")
     parser.add_argument("--docker-image", default="gh3-switch-clang")
+    parser.add_argument("--native-toolchain", action="store_true", help="Use native macOS arm64 devkitA64")
+    parser.add_argument("--devkitpro", type=Path, help="Native devkitPro prefix (default: DEVKITPRO or /opt/devkitpro)")
+    parser.add_argument("--experimental-gcc", action="store_true",
+                        help="Try another native devkitA64 GCC version with an SDK containing no GCC LTO")
     parser.add_argument("--jobs", type=int, default=6)
     parser.add_argument("--nro-name", default="Guitar Hero III: Legends of Rock")
     parser.add_argument("--nro-author", default="Guillerme Manhaes")
@@ -301,6 +473,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--compare-nro", type=Path, default=None, help="Optional reference NRO to diff sections against")
     parser.add_argument("--keep-workdir", action="store_true", help="Keep temporary build workspace after completion")
     args = parser.parse_args(argv)
+    if args.jobs < 1:
+        parser.error("--jobs must be at least 1")
+    if not args.native_toolchain and (args.devkitpro is not None or args.experimental_gcc):
+        parser.error("--devkitpro and --experimental-gcc require --native-toolchain")
 
     t_total_0 = time.monotonic()
     args.out.mkdir(parents=True, exist_ok=True)
@@ -312,11 +488,13 @@ def main(argv: list[str] | None = None) -> int:
             "xex_size_bytes": args.xex.stat().st_size if args.xex.is_file() else 0,
             "runtime_sdk_is_tarball": args.runtime_sdk.is_file(),
             "runtime_sdk_bytes": args.runtime_sdk.stat().st_size if args.runtime_sdk.is_file() else 0,
-            "docker_image": args.docker_image,
+            "toolchain_mode": "native" if args.native_toolchain else "docker",
             "jobs": args.jobs,
         },
         "steps": {},
     }
+    if not args.native_toolchain:
+        metrics["inputs"]["docker_image"] = args.docker_image
 
     try:
         # Step 1: Extract/verify Runtime SDK
@@ -330,6 +508,7 @@ def main(argv: list[str] | None = None) -> int:
             "abi_version": manifest["abi"]["abi_version"],
             "required_gcc_version": manifest["abi"]["gcc_lto_exact_version_required"],
             "runtime_sdk_sha256": sha256_file(args.runtime_sdk) if args.runtime_sdk.is_file() else None,
+            "unpacked_bytes": dir_size_bytes(sdk_dir),
         }
 
         # Step 2: Validate default.xex against supported_dumps.json
@@ -341,23 +520,35 @@ def main(argv: list[str] | None = None) -> int:
         metrics["steps"]["xex_validate_seconds"] = round(time.monotonic() - t0, 3)
         print(f"      OK: {xex_info['release']} ({xex_info['sha256'][:16]}...)")
 
-        # Verify Docker GCC exact version matches Runtime SDK LTO contract
-        gcc_check = run_docker_step(
-            args.docker_image,
-            [],
-            'echo "GCC=$(/opt/devkitpro/devkitA64/bin/aarch64-none-elf-g++ -dumpfullversion -dumpversion)"',
-        )
-        docker_gcc = ""
-        for line in gcc_check["stdout_tail"].splitlines():
-            if line.startswith("GCC="):
-                docker_gcc = line.split("=", 1)[1].strip()
-        req_gcc = manifest["abi"]["gcc_lto_exact_version_required"]
-        if docker_gcc != req_gcc:
-            raise RuntimeError(f"GCC LTO ABI mismatch: Docker has {docker_gcc}, Runtime SDK requires {req_gcc}")
+        rexglue_bin = resolve_rexglue(args.rexglue)
+        if args.native_toolchain:
+            devkitpro = (args.devkitpro or Path(os.environ.get("DEVKITPRO", "/opt/devkitpro"))).resolve()
+            compiler_tmp = workdir / "compiler-tmp"
+            compiler_tmp.mkdir()
+            native_env = os.environ | {"DEVKITPRO": str(devkitpro), "TMPDIR": str(compiler_tmp)}
+            for key in (
+                "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "CMAKE_GENERATOR", "CMAKE_TOOLCHAIN_FILE",
+                "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "LIBRARY_PATH", "GCC_EXEC_PREFIX", "COMPILER_PATH",
+            ):
+                native_env.pop(key, None)
+            metrics["native_toolchain"] = probe_native_toolchain(
+                devkitpro, rexglue_bin, sdk_dir, manifest, native_env, experimental=args.experimental_gcc,
+            )
+        else:
+            # The default build uses the same GCC LTO contract as the measured Docker baseline.
+            gcc_check = run_docker_step(
+                args.docker_image,
+                [],
+                'echo "GCC=$(/opt/devkitpro/devkitA64/bin/aarch64-none-elf-g++ -dumpfullversion -dumpversion)"',
+            )
+            docker_gcc = next((line[4:].strip() for line in gcc_check["stdout_tail"].splitlines()
+                               if line.startswith("GCC=")), "")
+            req_gcc = manifest["abi"]["gcc_lto_exact_version_required"]
+            if docker_gcc != req_gcc:
+                raise RuntimeError(f"GCC LTO ABI mismatch: Docker has {docker_gcc}, Runtime SDK requires {req_gcc}")
 
         # Step 3: Codegen from scratch (ZERO DATA/, ZERO pre-existing generated/)
         print("[3/8] Running ReXGlue codegen from clean default.xex...")
-        rexglue_bin = resolve_rexglue(args.rexglue)
         cg_root = workdir / "codegen"
         (cg_root / "extracted").mkdir(parents=True)
         (cg_root / "config").mkdir(parents=True)
@@ -412,35 +603,45 @@ def main(argv: list[str] | None = None) -> int:
         }
         print(f"      OK: {len(gen_cpp_files)} .cpp ({round(gen_bytes/(1024*1024),1)} MiB) in {t_codegen_total}s")
 
-        # Step 4: Compile guest objects (gh3_recomp) from scratch in Docker (ZERO DATA/ mounted!)
-        print(f"[4/8] Compiling {len(gen_cpp_files)} guest units (gh3_recomp) from scratch in Docker (-j {args.jobs})...")
+        # Step 4: Configure and compile the guest objects in a fresh directory.
+        mode = "natively" if args.native_toolchain else "in Docker"
+        print(f"[4/8] Compiling {len(gen_cpp_files)} guest units from scratch {mode} (-j {args.jobs})...")
         build_dir = workdir / "build_switch"
         build_dir.mkdir(parents=True)
         nro_version = args.nro_version or manifest["version"]
         job_waits_flag = "ON" if manifest["abi"]["switch_job_waits"] else "OFF"
 
-        compile_stats = run_docker_step(
-            args.docker_image,
-            [
-                (sdk_dir, "/sdk", True),
-                (gen_dir, "/generated", True),
-                (build_dir, "/build", False),
-            ],
-            (
-                "test ! -e /extracted && test ! -e /data\n"
-                "cmake -S /sdk/tools -B /build -G Ninja "
-                "-DCMAKE_BUILD_TYPE=Release "
-                "-DCMAKE_TOOLCHAIN_FILE=/sdk/cmake/switch-rexglue-gcc.cmake "
-                "-DGH3_RUNTIME_SDK=/sdk "
-                "-DGH3_GENERATED_DIR=/generated "
-                f"-DGH3_SWITCH_JOB_WAITS={job_waits_flag} "
-                f"-DGH3_LTO_JOBS={args.jobs} "
-                f'{shlex.quote("-DGH3_NRO_NAME=" + args.nro_name)} '
-                f'{shlex.quote("-DGH3_NRO_AUTHOR=" + args.nro_author)} '
-                f'{shlex.quote("-DGH3_NRO_VERSION=" + nro_version)}\n'
-                f"cmake --build /build --target gh3_recomp -j {args.jobs}\n"
-            ),
-        )
+        sdk_path, gen_path, build_path = ((sdk_dir, gen_dir, build_dir) if args.native_toolchain else
+                                          (Path("/sdk"), Path("/generated"), Path("/build")))
+        configure = [
+            "cmake", "-S", str(sdk_path / "tools"), "-B", str(build_path), "-G", "Ninja",
+            "-DCMAKE_BUILD_TYPE=Release",
+            f"-DCMAKE_TOOLCHAIN_FILE={sdk_path / 'cmake' / 'switch-rexglue-gcc.cmake'}",
+            f"-DGH3_RUNTIME_SDK={sdk_path}",
+            f"-DGH3_GENERATED_DIR={gen_path}",
+            f"-DGH3_SWITCH_JOB_WAITS={job_waits_flag}",
+            f"-DGH3_LTO_JOBS={args.jobs}",
+            f"-DGH3_NRO_NAME={args.nro_name}",
+            f"-DGH3_NRO_AUTHOR={args.nro_author}",
+            f"-DGH3_NRO_VERSION={nro_version}",
+        ]
+        build = ["cmake", "--build", str(build_path), "-j", str(args.jobs), "--target"]
+        mounts = [(sdk_dir, "/sdk", True), (gen_dir, "/generated", True), (build_dir, "/build", False)]
+        if args.native_toolchain:
+            prefix_map = ROOT / "cmake" / "guest-file-prefix-map.cmake"
+            configure.extend([
+                f"-DCMAKE_PROJECT_gh3_user_build_INCLUDE={prefix_map}",
+                f"-DPython3_EXECUTABLE={sys.executable}",
+            ])
+            compile_stats = run_native_step([configure, build + ["gh3_recomp"]], native_env, workdir, "compile")
+            ram_key = "process_tree_peak_rss_mib"
+        else:
+            compile_stats = run_docker_step(
+                args.docker_image, mounts,
+                "\n".join(["test ! -e /extracted && test ! -e /data", shlex.join(configure),
+                           shlex.join(build + ["gh3_recomp"])]),
+            )
+            ram_key = "cgroup_peak_ram_mib"
         obj_bytes = dir_size_bytes(build_dir)
         metrics["steps"]["guest_compile"] = {
             **compile_stats,
@@ -449,28 +650,24 @@ def main(argv: list[str] | None = None) -> int:
         }
         print(
             f"      OK: compiled in {compile_stats['elapsed_seconds']}s "
-            f"(peak RAM {compile_stats['cgroup_peak_ram_mib']} MiB, objects {round(obj_bytes/(1024*1024),1)} MiB)"
+            f"(peak RAM {compile_stats[ram_key]} MiB, objects {round(obj_bytes/(1024*1024),1)} MiB)"
         )
 
-        # Step 5: Link gh3 + package gh3.nro in Docker
+        # Step 5: Link gh3 and package the NRO.
         print(f"[5/8] Linking guest objects with Runtime SDK and packaging gh3.nro (-flto={args.jobs})...")
-        link_stats = run_docker_step(
-            args.docker_image,
-            [
-                (sdk_dir, "/sdk", True),
-                (gen_dir, "/generated", True),
-                (build_dir, "/build", False),
-            ],
-            f"cmake --build /build --target gh3 -j {args.jobs}\n",
-        )
+        if args.native_toolchain:
+            link_stats = run_native_step([build + ["gh3"]], native_env, workdir, "link")
+        else:
+            link_stats = run_docker_step(args.docker_image, mounts, shlex.join(build + ["gh3"]))
         metrics["steps"]["link_and_package"] = link_stats
         print(
             f"      OK: linked + packaged in {link_stats['elapsed_seconds']}s "
-            f"(peak RAM {link_stats['cgroup_peak_ram_mib']} MiB)"
+            f"(peak RAM {link_stats[ram_key]} MiB)"
         )
 
         # Measure peak temp workspace size BEFORE cleanup
-        temp_peak_bytes = dir_size_bytes(workdir)
+        temp_peak_bytes = max(dir_size_bytes(workdir), compile_stats.get("workspace_peak_bytes", 0),
+                              link_stats.get("workspace_peak_bytes", 0))
         metrics["temp_workspace_peak_bytes"] = temp_peak_bytes
         metrics["temp_workspace_peak_mib"] = round(temp_peak_bytes / (1024 * 1024), 2)
 
@@ -491,23 +688,23 @@ def main(argv: list[str] | None = None) -> int:
         nro_info = inspect_nro(out_nro)
         nro_info["check_nro_output"] = chk.stdout.strip()
         metrics["nro"] = nro_info
+        metrics["build_artifacts"] = {
+            name: file_identity(build_dir / name)
+            for name in ("gh3", "gh3.stripped.elf", "gh3.nacp")
+        }
         if args.compare_nro and args.compare_nro.is_file():
             metrics["reference_comparison"] = compare_nros(out_nro, args.compare_nro)
 
         # Step 7: Assemble SD installation package
         print("[7/8] Preparing SD card installation layout...")
-        sd_pkg = args.out / "sd" / "switch" / "gh3-nx"
-        (sd_pkg / "game").mkdir(parents=True, exist_ok=True)
-        shutil.copy2(out_nro, sd_pkg / "gh3-nx.nro")
-        shutil.copy2(sdk_dir / "config" / "gh3.toml", sd_pkg / "gh3.toml")
-        shutil.copy2(sdk_dir / "LICENSES.txt", sd_pkg / "LICENSES.txt")
-        write_install_readme(sd_pkg / "README-INSTALL.txt", xex_info["sha256"], nro_info["sha256"])
+        sd_pkg = package_sd(args.out, out_nro, sdk_dir, xex_info["sha256"], nro_info["sha256"])
 
         # Step 8: Record aggregate metrics
-        peak_ram_mib = max(
-            codegen_peak_mib,
-            compile_stats["cgroup_peak_ram_mib"],
-            link_stats["cgroup_peak_ram_mib"],
+        peak_ram_mib, peak_ram_measurement = max(
+            (codegen_peak_mib, "host_child_peak_ram_mib"),
+            (compile_stats[ram_key], ram_key),
+            (link_stats[ram_key], ram_key),
+            key=lambda measurement: measurement[0],
         )
         metrics["summary"] = {
             "total_seconds": round(time.monotonic() - t_total_0, 3),
@@ -515,6 +712,7 @@ def main(argv: list[str] | None = None) -> int:
             "guest_compile_seconds": compile_stats["elapsed_seconds"],
             "link_and_package_seconds": link_stats["elapsed_seconds"],
             "peak_ram_mib": peak_ram_mib,
+            "peak_ram_measurement": peak_ram_measurement,
             "temp_workspace_peak_mib": metrics["temp_workspace_peak_mib"],
             "nro_bytes": nro_info["total_bytes"],
             "nro_sha256": nro_info["sha256"],
