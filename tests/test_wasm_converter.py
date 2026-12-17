@@ -1,11 +1,6 @@
-"""Synthetic automated tests for the Phase 4.1 client-side web converter PoC.
+"""Verify the freestanding WASM encoder against the native C99 encoder.
 
-Verifies:
-1. Freestanding C99 -> wasm32 build of xma1.wasm (no external JS glue, <100 KB).
-2. Deterministic 9/9 SHA-256 bit-exact equivalence across ALL GH3 DLC files
-   (PAK, QB, DAT, and encrypted FSB3/XMA1) between xma1.wasm and native C99
-   compiled with -ffp-contract=off on identical PCM16 audio inputs.
-3. Static PoC bundle integrity (core_bundle.zip + zero backend upload endpoints).
+Identical PCM16 input must produce the same SHA-256 for all nine GH3 DLC files.
 """
 from __future__ import annotations
 
@@ -17,15 +12,12 @@ import shutil
 import struct
 import subprocess
 import sys
-import zipfile
 
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "tools"))
-sys.path.insert(0, str(REPO_ROOT / "tools" / "web_converter"))
 
-from build_poc import build_poc
 from gh3_converter.core.chart_parser import parse_chart
 from gh3_converter.core.crc import derive_song_ids
 from gh3_converter.core.fsb import XmaStream
@@ -68,22 +60,14 @@ def _make_wav_bytes(duration_s: float = 4.0, sr: int = 44100, freq_l: float = 22
 
 
 @pytest.mark.skipif(not _has_wasm_toolchain(), reason="LLVM wasm32 + wasm-ld + node required")
-def test_web_poc_build_and_9_of_9_bit_exact_equivalence(tmp_path: Path) -> None:
-    poc_out = tmp_path / "poc"
-    sizes = build_poc(poc_out, verify=True)
-    assert 10_000 < sizes["xma1.wasm"] < 120_000
-    assert sizes["core_bundle.zip"] > 10_000
-    assert (poc_out / ".nojekyll").is_file()
-    assert (poc_out / "build-manifest.json").is_file()
-
-    # Verify core_bundle.zip includes every pure-Python core module
-    core_expected = {p.name for p in (REPO_ROOT / "tools/gh3_converter/core").glob("*.py")}
-    with zipfile.ZipFile(poc_out / "core_bundle.zip") as zf:
-        bundled = {Path(n).name for n in zf.namelist() if n.startswith("gh3_converter/core/")}
-    assert bundled == core_expected
+def test_wasm_build_and_9_of_9_bit_exact_equivalence(tmp_path: Path) -> None:
+    xma_dir = REPO_ROOT / "tools/gh3_converter/xma"
+    wasm = tmp_path / "xma1.wasm"
+    subprocess.run(["bash", str(xma_dir / "build_wasm.sh"), str(wasm)], check=True)
+    assert 10_000 < wasm.stat().st_size < 120_000
+    assert wasm.read_bytes().startswith(b"\x00asm\x01\x00\x00\x00")
 
     # Compile native xma1_enc with -ffp-contract=off (matching IEEE-754 WASM contraction semantics)
-    xma_dir = REPO_ROOT / "tools/gh3_converter/xma"
     native_exe = tmp_path / "xma1_enc_nofma"
     subprocess.run(
         ["cc", "-O3", "-ffp-contract=off", "-std=c99",
@@ -160,7 +144,7 @@ const fs = require("fs");
 """
     wasm_json = tmp_path / "wasm_out.json"
     subprocess.run(
-        ["node", "-e", node_script, str(poc_out / "xma1.wasm"), str(prev_wav), str(song_wav), str(wasm_json)],
+        ["node", "-e", node_script, str(wasm), str(prev_wav), str(song_wav), str(wasm_json)],
         check=True,
     )
     wasm_streams = []
@@ -212,15 +196,3 @@ const fs = require("fs");
         h_nat = hashlib.sha256(nat_files[fname]).hexdigest()
         h_wasm = hashlib.sha256(wasm_files[fname]).hexdigest()
         assert h_nat == h_wasm, f"SHA-256 mismatch on {fname}: native={h_nat} vs wasm={h_wasm}"
-
-
-def test_github_pages_workflow_is_manual_and_verified() -> None:
-    wf = REPO_ROOT / ".github" / "workflows" / "pages.yml"
-    assert wf.is_file()
-    txt = wf.read_text(encoding="utf-8")
-    assert "workflow_dispatch:" in txt
-    assert "push:" not in txt
-    assert "build_poc.py --out out/site --verify" in txt
-    assert "tools/check_no_game_content.sh" in txt
-    assert "actions/deploy-pages@v4" in txt
-

@@ -7,6 +7,14 @@ This repository is a fork of [Guillerme Manhaes's original gh3-nx port](https://
 > [!IMPORTANT]
 > Use your own Xbox 360 disc and a supported dump. The original executable, game data, generated C++, compiled guest-code objects, and NRO remain on your machine. The SD package is for personal use.
 
+## Installation options
+
+**Web installer for players.** Start at the official GH3 Switch web installer. The public site checks your own game files in the browser and provides the custom song converter. Creating an installation or update ZIP requires a private copy of the installer with the matching NRO. [Open the web installer](https://erigold.github.io/gh3-ns-installer/) · [Installation guide and supported browsers](https://github.com/erigold/gh3-ns-installer/blob/main/docs/INSTALL.md)
+
+**Local build for developers and advanced users.** Build the port with your own supported `default.xex`, then copy the local package to your Switch microSD along with your game data. [Build from source](#build-from-source) · [Game Builder with a local Runtime SDK](#build-an-nro-from-a-local-runtime-sdk) · [Install the local package](#install-on-switch)
+
+This repository hosts the port, Game Builder, and command-line song converter. The browser tools and their deployment live in the independent installer repository. [Installer source](https://github.com/erigold/gh3-ns-installer)
+
 ## Current status
 
 - The validated public-source Switch build boots in Switch Application Mode and passes a **4-game global PERF PASS** at 720p handheld (`29.952` new frames/s baseline; `29.933` new frames/s re-verified on `feature/custom-songs`, `p99` 33.63–33.67 ms, zero gaps >= 100 ms, 100% Full Combo on *Slow Ride* and *Hit Me With Your Best Shot*), with stage, HUD, controls, audio, and A/V sync verified on physical hardware.
@@ -210,11 +218,8 @@ python3 tools/gh3_convert.py /path/to/song-folder --dry-run
   - Open notes default to green (`--open-notes green`, or `--open-notes drop` to omit).
   - Non-GH3 tracks (drums, vocals, keys, 6-fret GHL guitar) are ignored with explicit warnings; songs without any 5-fret guitar track fail cleanly with a descriptive error.
   - Missing difficulties (e.g. Expert-only charts) are preserved accurately as empty tracks rather than synthesized silently.
-- **Modular WebAssembly-ready core & official static web portal:** pure conversion logic (`tools/gh3_converter/core/`) has zero OS or filesystem dependencies, keeping `ffmpeg` isolated in [tools/gh3_converter/audio.py](tools/gh3_converter/audio.py). A verified 100% client-side web portal lives in [tools/web_converter/](tools/web_converter/) using Pyodide (`v0.27.5`, MPL-2.0) in a Web Worker, Web Audio API, and a freestanding 55 KB `xma1.wasm` build ([tools/gh3_converter/xma/build_wasm.sh](tools/gh3_converter/xma/build_wasm.sh)). It supports Clone Hero folders and `.zip` archives, metadata/difficulty previews, real progress, cancellation, and GitHub Pages hosting under `/gh3-ns/` ([.github/workflows/pages.yml](.github/workflows/pages.yml), manual `workflow_dispatch` only until release approval). Build and test locally under simulated `/gh3-ns/` hosting with:
-
-```bash
-python3 tools/web_converter/serve.py --port 8765 --base-path /gh3-ns
-```
+- **WebAssembly-ready core.** The pure Python conversion core keeps `ffmpeg` in the native audio path. The freestanding XMA1 build and native/WASM equivalence tests remain part of this repository. [Audio code](tools/gh3_converter/audio.py) · [WASM build script](tools/gh3_converter/xma/build_wasm.sh)
+- **Web song converter.** Convert Clone Hero folders and ZIP archives in the browser with Pyodide, the Web Audio API, and the XMA1 WebAssembly encoder. [Open the web converter](https://erigold.github.io/gh3-ns-installer/converter/)
 
 ### Known limitations
 
@@ -239,7 +244,7 @@ The initial port used an agent harness driven by short `claude -p` sessions gate
 
 **Original port and renderer.** Guillerme Manhaes and contributors to [gh3-nx](https://github.com/guillermedev75/gh3-nx), [ReXGlue](https://github.com/rexglue/rexglue-sdk) and its [Xenia](https://github.com/xenia-project/xenia) lineage, [project8-sw](https://github.com/R-drg/project8-sw) by R-drg, [nfsmw-nx](https://github.com/StevensND/nfsmw-nx) by StevensND, and [mesa-switch](https://github.com/danfromtico/mesa-switch) for NVK on Horizon. See [NOTICE](NOTICE) for copied code and its licenses.
 
-**Build and runtime.** [devkitPro](https://devkitpro.org/), [devkitA64](https://github.com/devkitPro/buildscripts), and [libnx](https://github.com/switchbrew/libnx) provide the Switch toolchain and runtime support. The graphics stack uses [Vulkan](https://www.khronos.org/vulkan/), [glslang](https://github.com/KhronosGroup/glslang), and [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools). The macOS path uses [MoltenVK](https://github.com/KhronosGroup/MoltenVK) and [SDL](https://github.com/libsdl-org/SDL). ReXGlue uses its pinned [FFmpeg dependency](https://github.com/wmarti/FFmpeg) for audio decoding.
+**Build and runtime.** [devkitPro](https://github.com/devkitPro), [devkitA64](https://github.com/devkitPro/buildscripts), and [libnx](https://github.com/switchbrew/libnx) provide the Switch toolchain and runtime support. The graphics stack uses [Vulkan](https://www.khronos.org/vulkan/), [glslang](https://github.com/KhronosGroup/glslang), and [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools). The macOS path uses [MoltenVK](https://github.com/KhronosGroup/MoltenVK) and [SDL](https://github.com/libsdl-org/SDL). ReXGlue uses its pinned [FFmpeg dependency](https://github.com/wmarti/FFmpeg) for audio decoding.
 
 **Custom Songs and converter.** [Onyx Music Game Toolkit](https://github.com/mtolly/onyx) by Michael Tolly (`mtolly/onyx`, GPL-3.0) served as the technical reference for Neversoft PAK containers, big-endian GH3 QB metadata/chart structures, and GH3 FSB3/DAT packaging. The multi-song catalog merger ([src/custom_songs.h](src/custom_songs.h), [src/custom_songs.cpp](src/custom_songs.cpp)) and the Python converter ([tools/gh3_convert.py](tools/gh3_convert.py), [tools/gh3_converter/](tools/gh3_converter/)) are clean-room implementations; the standalone C99 XMA1 encoder in [tools/gh3_converter/xma/](tools/gh3_converter/xma/) (`xma_encode.c`, `xma_encode.h`, `xma_tables.h`) is bundled directly from `mtolly/onyx` under GPL-3.0. See [NOTICE](NOTICE) for the full breakdown of copied code versus technical references.
 
