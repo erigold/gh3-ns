@@ -336,6 +336,67 @@ void ConvertBlock(Conversion conversion, xenos::Endian endian, uint8_t* out, con
   }
 }
 
+// Tight upper bound on guest memory bytes actually read by RunUntile for a
+// tiled 2D/cube texture. GetTiledAddressUpperBound2D rounds the last 32x32
+// macro-tile up to its full 8-16 KB span, which extends 1-3 4 KB pages past
+// packed mip tails and small tiled textures into unrelated adjacent memory.
+void ComputeExactTiledExtents(const texture_util::TextureGuestLayout& layout, uint32_t width,
+                              uint32_t height, uint32_t layers, uint32_t mip_max_level,
+                              xenos::TextureFormat format, bool has_base, bool has_mips,
+                              uint32_t& base_size_out, uint32_t& mip_size_out) {
+  const FormatInfo* fi = FormatInfo::Get(format);
+  const uint32_t block_width = fi->block_width;
+  const uint32_t block_height = fi->block_height;
+  const uint32_t guest_bytes_per_block = fi->bytes_per_block();
+  const uint32_t bpb_log2 = rex::log2_floor(guest_bytes_per_block);
+  const uint32_t level_count = std::min<uint32_t>(mip_max_level + 1, xenos::kTextureMaxMips);
+  uint32_t exact_base = 0;
+  uint32_t exact_mip = 0;
+  for (uint32_t lv = 0; lv < level_count; ++lv) {
+    if (lv == 0 && !has_base) continue;
+    if (lv > 0 && !has_mips) continue;
+    const bool is_packed = layout.packed_level != UINT32_MAX && lv >= layout.packed_level;
+    const uint32_t stored = lv == 0 ? 0 : (is_packed ? layout.packed_level : lv);
+    const texture_util::TextureGuestLayout::Level& gl =
+        lv == 0 ? layout.base : layout.mips[stored];
+    const uint32_t lw = std::max(width >> lv, 1u);
+    const uint32_t lh = std::max(height >> lv, 1u);
+    const uint32_t blocks_x = (lw + block_width - 1) / block_width;
+    const uint32_t blocks_y = (lh + block_height - 1) / block_height;
+    uint32_t lv_end = gl.level_data_extent_bytes;
+    // For 1- and 2-byte texels non-packed tiles interleave across 128x128 / 64x64
+    // blocks; keep the conservative bound there and tighten packed tails and all
+    // >= 4-byte-per-block formats (RGBA8, DXT1, DXT5, DXN) with partial 32x32 tiles.
+    if (is_packed || (bpb_log2 >= 2 && ((blocks_x & 31u) || (blocks_y & 31u)))) {
+      const uint32_t p_blks = gl.row_pitch_bytes >> bpb_log2;
+      uint32_t ox = 0, oy = 0, oz = 0;
+      if (is_packed) {
+        texture_util::GetPackedMipOffset(width, height, 1, format, lv, ox, oy, oz);
+      }
+      const uint32_t y_start = is_packed ? 0 : ((blocks_y - 1) & ~31u);
+      const uint32_t x_start = is_packed ? 0 : ((blocks_x - 1) & ~31u);
+      uint32_t slice_max = 0;
+      for (uint32_t by = y_start; by < blocks_y; ++by) {
+        for (uint32_t bx = x_start; bx < blocks_x; ++bx) {
+          const uint32_t off = uint32_t(texture_util::GetTiledOffset2D(
+              int32_t(bx + ox), int32_t(by + oy), p_blks, bpb_log2));
+          slice_max = std::max(slice_max, off + guest_bytes_per_block);
+        }
+      }
+      // Align up to 4 bytes to cover SwapXor(endian) byte-swap reads on <4B texels.
+      lv_end = std::min(lv_end, gl.array_slice_stride_bytes * (layers - 1) +
+                                    rex::align(slice_max, 4u));
+    }
+    if (lv == 0) {
+      exact_base = std::max(exact_base, lv_end);
+    } else {
+      exact_mip = std::max(exact_mip, layout.mip_offsets_bytes[stored] + lv_end);
+    }
+  }
+  base_size_out = has_base ? std::min(exact_base, layout.base.level_data_extent_bytes) : 0;
+  mip_size_out = has_mips ? std::min(exact_mip, layout.mips_total_extent_bytes) : 0;
+}
+
 }  // namespace
 
 // Host layout of one level: every layer tightly packed, rows in whole blocks.
@@ -538,6 +599,9 @@ struct TextureCache::Impl {
   struct Checked {
     uint64_t frame = UINT64_MAX;
     uint64_t texture_hash = 0;
+    uint32_t exact_base_size = 0;
+    uint32_t exact_mip_size = 0;
+    bool extents_ready = false;
     ChangeDetector base;
     ChangeDetector mips;
   };
@@ -1592,6 +1656,16 @@ VkImageView TextureCache::GetViewUncached(const xenos::xe_gpu_texture_fetch_t& f
 
   // The content, hashed at most once per frame for each layout.
   Impl::Checked& checked = im.checked[key_hash];
+  if (fetch.tiled) {
+    if (!checked.extents_ready) {
+      ComputeExactTiledExtents(layout, width, height, layers, mip_max_level, format,
+                               base_page != 0, mip_page != 0, checked.exact_base_size,
+                               checked.exact_mip_size);
+      checked.extents_ready = true;
+    }
+    base_size = checked.exact_base_size;
+    mip_size = checked.exact_mip_size;
+  }
   uint64_t texture_hash;
   if (checked.frame == im.frame) {
     texture_hash = checked.texture_hash;
