@@ -158,6 +158,13 @@ REXCVAR_DEFINE_BOOL(gh3_native_skip_unmodified_resolve, true, "GH3",
 REXCVAR_DEFINE_BOOL(gh3_native_tight_resolve_barriers, true, "GH3",
                     "D3-C: omit redundant transfer barrier before compute resolves and defer "
                     "post-compute resolve visibility to FlushResolveBarrier / to_clear / CopyToSized");
+REXCVAR_DEFINE_BOOL(gh3_native_direct_frontbuffer_swap, true, "GH3",
+                    "D5.2-A: defer known frontbuffer color resolve so Swap() samples the source "
+                    "RenderTarget directly with exact swizzle, eliminating the 1280x720 copy");
+REXCVAR_DEFINE_BOOL(gh3_native_skip_unread_resolves, true, "GH3",
+                    "D5.2-B: skip color resolves to destinations never read across 8+ consecutive "
+                    "frames (e.g., bloom-skipped 0x0BEEC000 and unused crowd mip targets); "
+                    "immediately re-arms if ever sampled");
 REXCVAR_DEFINE_BOOL(gh3_native_async_pipelines, true, "GH3",
                     "Native renderer: compile new pipelines on a worker thread and skip the "
                     "draws that need them until they are ready, instead of stalling the frame");
@@ -424,6 +431,8 @@ struct RenderTarget {
   uint32_t content_address = 0;
   // D3-B: monotonic generation incremented on every write/clear/blit/restore into this target.
   uint64_t write_gen = 1;
+  // D5.2-A: cached swizzled 2D color views for zero-copy Swap() directly from this target.
+  std::unordered_map<uint32_t, VkImageView> swizzled_views;
 };
 
 // The attachments of a rendering scope: color 0-3 and depth.
@@ -631,6 +640,24 @@ struct Renderer::Impl {
   uint64_t d3_direct_alias_clears = 0;
   uint64_t d3_unmodified_resolves_skipped = 0;
   uint64_t d3_last_log_frame = 0;
+  // D5.2: deferred frontbuffer resolve state and counters.
+  struct DeferredFrontbufferResolve {
+    bool active = false;
+    uint32_t address = 0;
+    RenderTarget* source = nullptr;
+    VkImage source_image = VK_NULL_HANDLE;
+    uint64_t source_gen = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    uint32_t host_swizzle = 0;
+  } deferred_fb_resolve;
+  std::unordered_set<uint32_t> known_frontbuffers;
+  uint64_t d5_direct_fb_swaps = 0;
+  uint64_t d5_deferred_fb_flushes = 0;
+  uint64_t d5_unread_resolves_skipped = 0;
+  void FlushDeferredFrontbufferResolve(const RenderTarget* written_rt = nullptr,
+                                       uint32_t read_addr = 0);
   bool CreateDepthConversion();
 
   // GPU time by render pass and resolve (gh3_native_gpu_profile): on one
@@ -961,6 +988,7 @@ struct Renderer::Impl {
     VkImageView view;
     VkImageView sample_view;
     VkDeviceMemory memory;
+    std::vector<VkImageView> extra_views;
   };
   std::vector<RetiredRenderTarget> retired_render_targets;
   // Staging for depth resolves (depth to buffer to color image).
@@ -1038,6 +1066,12 @@ struct Renderer::Impl {
     }
     VkImageView view =
         textures.GetView(regs->GetTextureFetch(slot), dimension, is_signed, upload);
+    if (deferred_fb_resolve.active) {
+      const uint32_t fetch_addr = regs->GetTextureFetch(slot).base_address << 12;
+      if (fetch_addr == deferred_fb_resolve.address) {
+        FlushDeferredFrontbufferResolve(nullptr, fetch_addr);
+      }
+    }
     e.texture = slot_texture = textures.last_texture();
     e.valid_until = slot_valid_until = textures.last_valid_until();
     e.frame = frame;
@@ -2245,7 +2279,7 @@ bool Renderer::Impl::ComputeColorCopy(VkCommandBuffer c, VkImageView source, VkI
                                 0, nullptr);
   dfn().vkCmdPushConstants(c, copy_color_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params),
                            params);
-  dfn().vkCmdDispatch(c, (width + 7) / 8, (height + 7) / 8, 1);
+  dfn().vkCmdDispatch(c, (width + 31) / 32, (height + 7) / 8, 1);
   if (emit_after_barrier) {
     VkMemoryBarrier after = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
                              VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
@@ -2493,6 +2527,8 @@ void Renderer::Impl::Shutdown() {
   vkDeviceWaitIdle(vk);
   textures.Shutdown();
   for (auto& [key, rt] : render_targets) {
+    for (auto& [sk, sv] : rt->swizzled_views) dfn().vkDestroyImageView(vk, sv, nullptr);
+    rt->swizzled_views.clear();
     if (rt->sample_view) dfn().vkDestroyImageView(vk, rt->sample_view, nullptr);
     if (rt->view) dfn().vkDestroyImageView(vk, rt->view, nullptr);
     if (rt->image) dfn().vkDestroyImage(vk, rt->image, nullptr);
@@ -2500,6 +2536,7 @@ void Renderer::Impl::Shutdown() {
   }
   render_targets.clear();
   for (auto& retired : retired_render_targets) {
+    for (VkImageView sv : retired.extra_views) dfn().vkDestroyImageView(vk, sv, nullptr);
     if (retired.sample_view) dfn().vkDestroyImageView(vk, retired.sample_view, nullptr);
     dfn().vkDestroyImageView(vk, retired.view, nullptr);
     dfn().vkDestroyImage(vk, retired.image, nullptr);
@@ -3856,7 +3893,13 @@ RenderTarget* Renderer::Impl::CreateOrGetRenderTarget(const RenderTargetKey& key
     }
     // Destroyed once this frame is done on the GPU (waiting for idle here
     // was a visible hitch).
-    retired_render_targets.push_back({frame, old->image, old->view, old->sample_view, old->memory});
+    FlushDeferredFrontbufferResolve(old, 0);
+    std::vector<VkImageView> old_extra;
+    old_extra.reserve(old->swizzled_views.size());
+    for (auto& [sk, sv] : old->swizzled_views) old_extra.push_back(sv);
+    old->swizzled_views.clear();
+    retired_render_targets.push_back(
+        {frame, old->image, old->view, old->sample_view, old->memory, std::move(old_extra)});
   }
   VkMemoryBarrier after = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
                            VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -4073,8 +4116,11 @@ bool Renderer::Impl::BeginPass(const PassTargets& targets, uint32_t wanted_heigh
   // F3.3: um alvo que entregou a imagem a um resolve volta a ser desenhado com loadOp LOAD, então o
   // conteúdo vem de volta antes do passe. Um clear inteiro (o do ZCULL) o dispensa.
   for (uint32_t i = 0; i < 4; ++i) {
-    if (targets.color[i] && targets.color[i]->content_address) {
-      RestoreTargetContent(targets.color[i]);
+    if (targets.color[i]) {
+      FlushDeferredFrontbufferResolve(targets.color[i], 0);
+      if (targets.color[i]->content_address) {
+        RestoreTargetContent(targets.color[i]);
+      }
     }
   }
   if (targets.depth && targets.depth->content_address) {
@@ -5809,6 +5855,36 @@ void Renderer::Impl::Resolve() {
       }
       if (skip_copy) {
         ++d3_unmodified_resolves_skipped;
+      } else if (!scaled && !msaa && !is_depth && !copy_control.color_clear_enable &&
+                 !copy_control.depth_clear_enable && x0 == 0 && y0 == 0 &&
+                 source->samples == VK_SAMPLE_COUNT_1_BIT &&
+                 textures.StorageCapable(dest->format) && dest->sized.empty() &&
+                 REXCVAR_GET(gh3_native_direct_frontbuffer_swap) &&
+                 !dest->ever_sampled_by_draw &&
+                 known_frontbuffers.count(dest_base & 0x1FFFFFFF)) {
+        // D5.2-A: defer frontbuffer copy; Swap() will sample source->image directly.
+        if (deferred_fb_resolve.active &&
+            deferred_fb_resolve.address != (dest_base & 0x1FFFFFFF)) {
+          FlushDeferredFrontbufferResolve();
+        }
+        deferred_fb_resolve.active = true;
+        deferred_fb_resolve.address = dest_base & 0x1FFFFFFF;
+        deferred_fb_resolve.source = source;
+        deferred_fb_resolve.source_image = source->image;
+        deferred_fb_resolve.source_gen = source->write_gen;
+        deferred_fb_resolve.width = width;
+        deferred_fb_resolve.height = height;
+        deferred_fb_resolve.format = dest_format;
+        deferred_fb_resolve.host_swizzle = host_swizzle;
+        dest->last_resolve_valid = false;
+      } else if (!scaled && !msaa && !is_depth && !copy_control.color_clear_enable &&
+                 !copy_control.depth_clear_enable && dest->sized.empty() && !dest->ever_read &&
+                 !known_frontbuffers.count(dest_base & 0x1FFFFFFF) &&
+                 REXCVAR_GET(gh3_native_skip_unread_resolves) &&
+                 ++dest->consecutive_unread_resolves >= 8) {
+        // D5.2-B: provably unread resolve destination (0 reads across >=8 consecutive resolves).
+        ++d5_unread_resolves_skipped;
+        dest->last_resolve_valid = false;
       } else {
         did_copy = true;
         dest->last_resolve_valid = false;
@@ -5879,7 +5955,7 @@ void Renderer::Impl::Resolve() {
                                             1, &set, 0, nullptr);
               dfn().vkCmdPushConstants(c, depth_copy_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                                        sizeof(params), params);
-              dfn().vkCmdDispatch(c, (width + 7) / 8, (height + 7) / 8, 1);
+              dfn().vkCmdDispatch(c, (width + 31) / 32, (height + 7) / 8, 1);
             }
             if (!tight_barriers) {
               // Readers: the draws, CopyToSized below, and the next depth test.
@@ -6175,8 +6251,34 @@ void Renderer::Impl::Resolve() {
   }
   if (frame >= d3_last_log_frame + 300) {
     d3_last_log_frame = frame;
-    REXLOG_INFO("[native] D3 EDRAM: direct_alias_clears={} unmodified_resolves_skipped={}",
-                d3_direct_alias_clears, d3_unmodified_resolves_skipped);
+    REXLOG_INFO("[native] D3 EDRAM: direct_alias_clears={} unmodified_resolves_skipped={} | "
+                "D5 resolves: direct_fb_swaps={} deferred_fb_flushes={} unread_skipped={}",
+                d3_direct_alias_clears, d3_unmodified_resolves_skipped, d5_direct_fb_swaps,
+                d5_deferred_fb_flushes, d5_unread_resolves_skipped);
+  }
+}
+
+void Renderer::Impl::FlushDeferredFrontbufferResolve(const RenderTarget* written_rt,
+                                                     uint32_t read_addr) {
+  if (!deferred_fb_resolve.active) return;
+  if (written_rt && written_rt != deferred_fb_resolve.source) return;
+  if (read_addr && read_addr != deferred_fb_resolve.address) return;
+  const auto p = deferred_fb_resolve;
+  deferred_fb_resolve.active = false;
+  if (!p.source || p.source->image != p.source_image || p.source->write_gen != p.source_gen) {
+    return;
+  }
+  BeginRecording();
+  EndPass();
+  VkCommandBuffer c = cmd();
+  ResolveDestination* dest = textures.GetResolveDestination(
+      p.address, p.width, p.height, p.format, p.host_swizzle, c);
+  if (!dest) return;
+  const bool tight_barriers = REXCVAR_GET(gh3_native_tight_resolve_barriers);
+  if (ComputeColorCopy(c, p.source->view, dest->view, 0, 0, 0, 0, p.width, p.height,
+                       !tight_barriers)) {
+    resolve_barrier_pending = true;
+    ++d5_deferred_fb_flushes;
   }
 }
 
@@ -6222,8 +6324,41 @@ void Renderer::Impl::Swap(rex::ui::Presenter* presenter, uint32_t frontbuffer, u
     guest_swizzle = fetch.swizzle;
   }
   uint32_t source_width = 0, source_height = 0;
-  VkImageView source_view =
-      textures.GetResolveDestinationView2D(address, guest_swizzle, &source_width, &source_height);
+  known_frontbuffers.insert(address);
+  VkImageView source_view = VK_NULL_HANDLE;
+  if (deferred_fb_resolve.active && deferred_fb_resolve.address == address &&
+      deferred_fb_resolve.source &&
+      deferred_fb_resolve.source->image == deferred_fb_resolve.source_image &&
+      deferred_fb_resolve.source->write_gen == deferred_fb_resolve.source_gen) {
+    RenderTarget* fb_src = deferred_fb_resolve.source;
+    const uint32_t swizzle_key =
+        TextureCache::ComposeSwizzle(guest_swizzle, deferred_fb_resolve.host_swizzle);
+    auto sv_it = fb_src->swizzled_views.find(swizzle_key);
+    if (sv_it != fb_src->swizzled_views.end()) {
+      source_view = sv_it->second;
+    } else {
+      source_view = textures.CreateSwizzledColorView2D(
+          fb_src->image, deferred_fb_resolve.format, guest_swizzle,
+          deferred_fb_resolve.host_swizzle);
+      if (source_view) {
+        fb_src->swizzled_views.emplace(swizzle_key, source_view);
+      }
+    }
+    if (source_view) {
+      source_width = deferred_fb_resolve.width;
+      source_height = deferred_fb_resolve.height;
+      deferred_fb_resolve.active = false;
+      resolve_barrier_pending = true;
+      ++d5_direct_fb_swaps;
+    }
+  }
+  if (!source_view) {
+    if (deferred_fb_resolve.active && deferred_fb_resolve.address == address) {
+      FlushDeferredFrontbufferResolve(nullptr, address);
+    }
+    source_view =
+        textures.GetResolveDestinationView2D(address, guest_swizzle, &source_width, &source_height);
+  }
   static uint32_t missing_logged = 0;
   if (!source_view && missing_logged < 8) {
     ++missing_logged;
@@ -6452,6 +6587,7 @@ void Renderer::Impl::Swap(rex::ui::Presenter* presenter, uint32_t frontbuffer, u
   FreeRetiredSetPools();
   for (auto it = retired_render_targets.begin(); it != retired_render_targets.end();) {
     if (it->frame <= completed_frame) {
+      for (VkImageView sv : it->extra_views) dfn().vkDestroyImageView(vk, sv, nullptr);
       if (it->sample_view) dfn().vkDestroyImageView(vk, it->sample_view, nullptr);
       dfn().vkDestroyImageView(vk, it->view, nullptr);
       dfn().vkDestroyImage(vk, it->image, nullptr);

@@ -96,6 +96,10 @@ struct ResolveDestination {
   uint32_t last_resolve_h = 0;
   VkFormat last_resolve_format = VK_FORMAT_UNDEFINED;
   uint32_t last_resolve_swizzle = 0;
+  // D5.2: demand-tracking for unread resolves and frontbuffer direct-swap safety.
+  bool ever_read = false;
+  bool ever_sampled_by_draw = false;
+  uint32_t consecutive_unread_resolves = 0;
 };
 
 struct TextureCacheStats {
@@ -182,6 +186,10 @@ class TextureCache {
                                          int32_t dest_x, int32_t dest_y, uint32_t width,
                                          uint32_t height)>;
   void SetComputeCopy(ComputeCopy copy);
+  // Returns a plain 2D color view of an image with exact guest-to-host swizzle (for direct Swap).
+  VkImageView CreateSwizzledColorView2D(VkImage image, VkFormat format, uint32_t guest_swizzle,
+                                        uint32_t host_swizzle) const;
+  static uint32_t ComposeSwizzle(uint32_t guest_swizzle, uint32_t host_swizzle);
   // Whether images of this format can be written by the compute copy.
   bool StorageCapable(VkFormat format);
 

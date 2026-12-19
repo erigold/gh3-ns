@@ -1102,6 +1102,8 @@ VkImageView TextureCache::GetResolveDestinationView2D(uint32_t address, uint32_t
     return VK_NULL_HANDLE;
   }
   ResolveDestination& dest = *it->second;
+  dest.ever_read = true;
+  dest.consecutive_unread_resolves = 0;
   *width_out = dest.width;
   *height_out = dest.height;
   uint32_t swizzle = GuestToHostSwizzle(guest_swizzle, dest.host_swizzle);
@@ -1125,6 +1127,32 @@ VkImageView TextureCache::GetResolveDestinationView2D(uint32_t address, uint32_t
     return VK_NULL_HANDLE;
   }
   dest.texture_views.emplace(key, result);
+  return result;
+}
+
+uint32_t TextureCache::ComposeSwizzle(uint32_t guest_swizzle, uint32_t host_swizzle) {
+  return GuestToHostSwizzle(guest_swizzle, host_swizzle);
+}
+
+VkImageView TextureCache::CreateSwizzledColorView2D(VkImage image, VkFormat format,
+                                                    uint32_t guest_swizzle,
+                                                    uint32_t host_swizzle) const {
+  const Impl& im = *impl_;
+  uint32_t swizzle = GuestToHostSwizzle(guest_swizzle, host_swizzle);
+  VkImageViewCreateInfo view = {};
+  view.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+  view.image = image;
+  view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+  view.format = format;
+  view.components = {ComponentSwizzle(swizzle, 0), ComponentSwizzle(swizzle, 1),
+                     ComponentSwizzle(swizzle, 2), ComponentSwizzle(swizzle, 3)};
+  view.subresourceRange =
+      rex::ui::vulkan::util::InitializeSubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT);
+  VkImageView result = VK_NULL_HANDLE;
+  if (im.device->functions().vkCreateImageView(im.device->device(), &view, nullptr, &result) !=
+      VK_SUCCESS) {
+    return VK_NULL_HANDLE;
+  }
   return result;
 }
 
@@ -1486,6 +1514,9 @@ VkImageView TextureCache::GetViewUncached(const xenos::xe_gpu_texture_fetch_t& f
     }
     if (it != im.resolve_destinations.end()) {
       ResolveDestination& dest = *it->second;
+      dest.ever_read = true;
+      dest.ever_sampled_by_draw = true;
+      dest.consecutive_unread_resolves = 0;
       uint32_t swizzle = GuestToHostSwizzle(fetch.swizzle, dest.host_swizzle);
       const uint32_t fetch_width = width_minus_1 + 1, fetch_height = height_minus_1 + 1;
       if ((fetch_width != dest.width || fetch_height != dest.height) && fetch_width <= 8192 &&

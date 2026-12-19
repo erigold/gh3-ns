@@ -10,7 +10,7 @@
 //   glslangValidator -S comp -V --target-env vulkan1.1
 //     --vn kDepthToFloatCs -o depth_to_float_cs.h depth_to_float.cs.glsl
 #extension GL_EXT_samplerless_texture_functions : require
-layout(local_size_x = 8, local_size_y = 8) in;
+layout(local_size_x = 16, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform texture2D depth_buffer;
 layout(set = 0, binding = 1, r32f) uniform writeonly image2D dest;
 layout(push_constant) uniform Params {
@@ -18,10 +18,21 @@ layout(push_constant) uniform Params {
   uvec2 size;
 };
 void main() {
-  uvec2 p = gl_GlobalInvocationID.xy;
-  if (p.x >= size.x || p.y >= size.y) {
+  uint y = gl_GlobalInvocationID.y;
+  if (y >= size.y) {
     return;
   }
-  ivec2 c = origin + ivec2(p);
-  imageStore(dest, c, vec4(texelFetch(depth_buffer, c, 0).r));
+  uint x0 = gl_GlobalInvocationID.x * 2u;
+  if (x0 >= size.x) {
+    return;
+  }
+  ivec2 c0 = origin + ivec2(int(x0), int(y));
+  float d0 = texelFetch(depth_buffer, c0, 0).r;
+  if (x0 + 1u < size.x) {
+    float d1 = texelFetch(depth_buffer, c0 + ivec2(1, 0), 0).r;
+    imageStore(dest, c0, vec4(d0));
+    imageStore(dest, c0 + ivec2(1, 0), vec4(d1));
+  } else {
+    imageStore(dest, c0, vec4(d0));
+  }
 }
