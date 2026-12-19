@@ -23,7 +23,8 @@ inline constexpr uint32_t kFormat = 1;
 inline constexpr uint32_t kSpirvMagic = 0x07230203;
 
 // FNV-1a 64 sobre as palavras do módulo de entrada e os passes ligados.
-inline uint64_t Key(const std::vector<uint32_t>& input, bool simplify, bool optimize) {
+inline uint64_t Key(const std::vector<uint32_t>& input, bool simplify, bool optimize,
+                    bool fast_math = false) {
   uint64_t h = 0xcbf29ce484222325ull;
   auto mix = [&h](uint32_t v) {
     for (int i = 0; i < 4; ++i) {
@@ -32,7 +33,7 @@ inline uint64_t Key(const std::vector<uint32_t>& input, bool simplify, bool opti
     }
   };
   mix(kFormat);
-  mix((simplify ? 1u : 0u) | (optimize ? 2u : 0u));
+  mix((simplify ? 1u : 0u) | (optimize ? 2u : 0u) | (fast_math ? 4u : 0u));
   mix(uint32_t(input.size()));
   for (uint32_t w : input) mix(w);
   return h;

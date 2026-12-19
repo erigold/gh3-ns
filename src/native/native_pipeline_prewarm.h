@@ -37,6 +37,7 @@ constexpr uint32_t kPassSpirvOpt = 1u << 0;
 constexpr uint32_t kPassShaderSimplify = 1u << 1;
 constexpr uint32_t kPassTextureSigns = 1u << 2;
 constexpr uint32_t kPassImplicitLod = 1u << 3;
+constexpr uint32_t kPassFastMath = 1u << 4;
 // Teto do arquivo: um jogo inteiro viu ~100 pipelines; o teto protege contra um arquivo corrompido
 // ou um cache que cresceu sem limite.
 constexpr uint32_t kMaxEntries = 4096;
@@ -48,12 +49,13 @@ constexpr size_t kHeaderBytes = 4 * sizeof(uint64_t);
 // kFormatVersion nos bits altos, os passes nos baixos: a troca de um passe muda o nome do cache do
 // driver e a versão do arquivo de prewarm, então nada antigo é reaproveitado.
 inline uint32_t CacheVersion(bool spirv_opt, bool shader_simplify, bool texture_signs = false,
-                             bool implicit_lod = false) {
+                             bool implicit_lod = false, bool fast_math = false) {
   uint32_t version = kFormatVersion << 8;
   if (spirv_opt) version |= kPassSpirvOpt;
   if (shader_simplify) version |= kPassShaderSimplify;
   if (texture_signs) version |= kPassTextureSigns;
   if (implicit_lod) version |= kPassImplicitLod;
+  if (fast_math) version |= kPassFastMath;
   return version;
 }
 
