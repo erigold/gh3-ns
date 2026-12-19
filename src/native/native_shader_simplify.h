@@ -37,20 +37,32 @@ namespace gh3::native::shader_simplify {
 namespace op {
 constexpr uint16_t kExtInstImport = 11;
 constexpr uint16_t kExtInst = 12;
+constexpr uint16_t kEntryPoint = 15;
 constexpr uint16_t kExecutionMode = 16;
 constexpr uint16_t kCapability = 17;
 constexpr uint16_t kConstant = 43;
 constexpr uint16_t kConstantComposite = 44;
 constexpr uint16_t kDecorate = 71;
+constexpr uint16_t kCompositeConstruct = 80;
+constexpr uint16_t kCompositeExtract = 81;
 constexpr uint16_t kCopyObject = 83;
+constexpr uint16_t kImageSampleImplicitLod = 87;
+constexpr uint16_t kImageSampleExplicitLod = 88;
 constexpr uint16_t kImageQuerySizeLod = 103;
 constexpr uint16_t kImageQuerySize = 104;
 constexpr uint16_t kImageQueryLod = 105;
 constexpr uint16_t kImageQueryLevels = 106;
 constexpr uint16_t kImageQuerySamples = 107;
 constexpr uint16_t kFMul = 133;
+constexpr uint16_t kVectorTimesScalar = 142;
 constexpr uint16_t kSelect = 169;
 constexpr uint16_t kFOrdEqual = 180;
+constexpr uint16_t kDPdx = 207;
+constexpr uint16_t kDPdy = 208;
+constexpr uint16_t kDPdxFine = 210;
+constexpr uint16_t kDPdyFine = 211;
+constexpr uint16_t kDPdxCoarse = 213;
+constexpr uint16_t kDPdyCoarse = 214;
 constexpr uint16_t kPhi = 245;
 constexpr uint16_t kLoopMerge = 246;
 constexpr uint16_t kSelectionMerge = 247;
@@ -59,8 +71,12 @@ constexpr uint16_t kBranch = 249;
 constexpr uint16_t kBranchConditional = 250;
 constexpr uint16_t kSwitch = 251;
 
+constexpr uint32_t kExecutionModelFragment = 4;
 constexpr uint32_t kGlslFAbs = 4;
+constexpr uint32_t kGlslExp2 = 29;
 constexpr uint32_t kGlslNMin = 79;
+constexpr uint32_t kImageOperandBias = 0x1;
+constexpr uint32_t kImageOperandGrad = 0x4;
 constexpr uint32_t kDecorationNoContraction = 42;
 constexpr uint32_t kSignedZeroInfNanPreserve = 4461;
 }  // namespace op
@@ -90,6 +106,7 @@ struct Outcome {
   uint32_t branches = 0;
   uint32_t exact_muls = 0;
   uint32_t no_contraction = 0;
+  uint32_t implicit_lod = 0;
   uint32_t instructions_before = 0;
   uint32_t instructions_after = 0;
   size_t words_before = 0;
@@ -153,7 +170,11 @@ inline bool IsValidModule(const std::vector<uint32_t>& binary) {
 // When fast_math=true (D5.3), also collapses Xenia's D3D9 0*Inf==0 exact-mul guards
 // (FMul + FAbs + FAbs + NMin + FOrdEqual(0) + Select(0)) and strips NoContraction +
 // SignedZeroInfNanPreserve so spirv-opt and NVK NAK can fuse FMUL+FADD into FFMA.
-inline Outcome Simplify(std::vector<uint32_t>& binary, bool fast_math = false) {
+// When implicit_lod=true (D5.3-B), rewrites fragment OpImageSampleExplicitLod Grad
+// with (DPdx(uv)*Exp2(bias), DPdy(uv)*Exp2(bias)) to OpImageSampleImplicitLod Bias %bias
+// so Maxwell GM20B TMU executes full-rate TEX.B instead of half-rate TEXG.
+inline Outcome Simplify(std::vector<uint32_t>& binary, bool fast_math = false,
+                        bool implicit_lod = false) {
   Outcome outcome;
   outcome.words_before = binary.size();
   outcome.words_after = binary.size();
@@ -189,6 +210,14 @@ inline Outcome Simplify(std::vector<uint32_t>& binary, bool fast_math = false) {
   };
   std::unordered_map<uint32_t, FMulInfo> fmul_of;
   std::unordered_map<uint32_t, uint32_t> ford_eq_zero;
+  // D5.3-B implicit-lod pattern tables (only populated when implicit_lod=true).
+  bool is_fragment_shader = false;
+  std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> vec_times_scalar;
+  std::unordered_map<uint32_t, uint32_t> dpdx_of;
+  std::unordered_map<uint32_t, uint32_t> dpdy_of;
+  std::unordered_map<uint32_t, uint32_t> exp2_of;
+  std::unordered_map<uint32_t, std::vector<uint32_t>> composite_construct;
+  std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> composite_extract;
   {
     uint32_t block = 0;
     uint32_t block_instructions = 0;
@@ -279,6 +308,32 @@ inline Outcome Simplify(std::vector<uint32_t>& binary, bool fast_math = false) {
           }
         }
       }
+      if (implicit_lod) {
+        if (opcode == op::kEntryPoint && words >= 2 &&
+            binary[i + 1] == op::kExecutionModelFragment) {
+          is_fragment_shader = true;
+        } else if (opcode == op::kVectorTimesScalar && words == 5) {
+          vec_times_scalar[binary[i + 2]] = {binary[i + 3], binary[i + 4]};
+        } else if ((opcode == op::kDPdx || opcode == op::kDPdxCoarse || opcode == op::kDPdxFine) &&
+                   words == 4) {
+          dpdx_of[binary[i + 2]] = binary[i + 3];
+        } else if ((opcode == op::kDPdy || opcode == op::kDPdyCoarse || opcode == op::kDPdyFine) &&
+                   words == 4) {
+          dpdy_of[binary[i + 2]] = binary[i + 3];
+        } else if (opcode == op::kExtInst && glsl_import && words == 6 &&
+                   binary[i + 3] == glsl_import && binary[i + 4] == op::kGlslExp2) {
+          exp2_of[binary[i + 2]] = binary[i + 5];
+        } else if (opcode == op::kCompositeConstruct && words >= 4) {
+          std::vector<uint32_t> elems;
+          elems.reserve(words - 3);
+          for (uint32_t w = 3; w < words; ++w) {
+            elems.push_back(binary[i + w]);
+          }
+          composite_construct[binary[i + 2]] = std::move(elems);
+        } else if (opcode == op::kCompositeExtract && words == 5) {
+          composite_extract[binary[i + 2]] = {binary[i + 3], binary[i + 4]};
+        }
+      }
       i += words;
     }
     finish_block();
@@ -360,6 +415,59 @@ inline Outcome Simplify(std::vector<uint32_t>& binary, bool fast_math = false) {
       if (opcode == op::kDecorate) ++outcome.no_contraction;
       i += words;
       continue;
+    }
+    if (implicit_lod && is_fragment_shader && opcode == op::kImageSampleExplicitLod &&
+        words == 8 && binary[i + 5] == op::kImageOperandGrad) {
+      const uint32_t res_type = binary[i + 1];
+      const uint32_t res_id = binary[i + 2];
+      const uint32_t sampled_img = binary[i + 3];
+      const uint32_t coord = binary[i + 4];
+      const uint32_t dx = binary[i + 6];
+      const uint32_t dy = binary[i + 7];
+      auto vdx_it = vec_times_scalar.find(dx);
+      auto vdy_it = vec_times_scalar.find(dy);
+      if (vdx_it != vec_times_scalar.end() && vdy_it != vec_times_scalar.end() &&
+          vdx_it->second.second == vdy_it->second.second) {
+        auto ddx_it = dpdx_of.find(vdx_it->second.first);
+        auto ddy_it = dpdy_of.find(vdy_it->second.first);
+        auto exp_it = exp2_of.find(vdx_it->second.second);
+        if (ddx_it != dpdx_of.end() && ddy_it != dpdy_of.end() &&
+            ddx_it->second == ddy_it->second && exp_it != exp2_of.end()) {
+          const uint32_t uv = ddx_it->second;
+          bool uv_matches = (uv == coord);
+          if (!uv_matches) {
+            auto cc_it = composite_construct.find(coord);
+            if (cc_it != composite_construct.end() && cc_it->second.size() >= 2) {
+              const auto& c_elems = cc_it->second;
+              if (c_elems[0] == uv) {
+                uv_matches = true;
+              } else {
+                auto uv_cc_it = composite_construct.find(uv);
+                if (uv_cc_it != composite_construct.end() && uv_cc_it->second.size() == 2 &&
+                    uv_cc_it->second[0] == c_elems[0] && uv_cc_it->second[1] == c_elems[1]) {
+                  uv_matches = true;
+                } else {
+                  auto e0 = composite_extract.find(c_elems[0]);
+                  auto e1 = composite_extract.find(c_elems[1]);
+                  if (e0 != composite_extract.end() && e1 != composite_extract.end() &&
+                      e0->second.first == uv && e0->second.second == 0 &&
+                      e1->second.first == uv && e1->second.second == 1) {
+                    uv_matches = true;
+                  }
+                }
+              }
+            }
+          }
+          if (uv_matches) {
+            detail::PushInstruction(
+                out, op::kImageSampleImplicitLod,
+                {res_type, res_id, sampled_img, coord, op::kImageOperandBias, exp_it->second});
+            ++outcome.implicit_lod;
+            i += words;
+            continue;
+          }
+        }
+      }
     }
     if (fast_math && opcode == op::kSelect && words == 6) {
       const uint32_t res_type = binary[i + 1];
@@ -454,7 +562,7 @@ inline Outcome Simplify(std::vector<uint32_t>& binary, bool fast_math = false) {
   }
 
   outcome.modified = outcome.max_min || outcome.texture_queries || outcome.branches ||
-                     outcome.exact_muls || outcome.no_contraction;
+                     outcome.exact_muls || outcome.no_contraction || outcome.implicit_lod;
   outcome.words_after = out.size();
   outcome.instructions_after = spirv_opt::CountInstructions(out);
   if (!outcome.modified) {
@@ -482,6 +590,7 @@ struct Stats {
   uint64_t branches = 0;
   uint64_t exact_muls = 0;
   uint64_t no_contraction = 0;
+  uint64_t implicit_lod = 0;
   uint64_t words_before = 0;
   uint64_t words_after = 0;
   uint64_t fallbacks = 0;
@@ -493,6 +602,7 @@ struct Stats {
     branches += outcome.branches;
     exact_muls += outcome.exact_muls;
     no_contraction += outcome.no_contraction;
+    implicit_lod += outcome.implicit_lod;
     words_before += outcome.words_before;
     words_after += outcome.words_after;
     if (outcome.fallback) {

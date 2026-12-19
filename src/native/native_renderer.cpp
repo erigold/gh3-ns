@@ -215,6 +215,10 @@ REXCVAR_DEFINE_BOOL(gh3_native_shader_simplify, true, "GH3",
 REXCVAR_DEFINE_BOOL(gh3_native_shader_fast_math, true, "GH3",
                     "D5.3: collapse Xenia D3D9 0*Inf==0 exact-mul guards and strip NoContraction / "
                     "SignedZeroInfNanPreserve so spirv-opt and NVK NAK fuse FMUL+FADD into FFMA");
+REXCVAR_DEFINE_BOOL(gh3_native_shader_implicit_lod, true, "GH3",
+                    "D5.3-B: rewrite fragment OpImageSampleExplicitLod Grad (DPdx*Exp2(bias)) to "
+                    "OpImageSampleImplicitLod Bias so Maxwell TMU uses full-rate TEX.B instead of "
+                    "half-rate TEXG");
 REXCVAR_DEFINE_BOOL(gh3_native_pipeline_prewarm, true, "GH3",
                     "Guarda as chaves dos pipelines usados (com o microcodigo dos shaders) ao lado "
                     "do cache do driver e recria esses pipelines na inicializacao, antes do jogo: "
@@ -2709,7 +2713,8 @@ VkShaderModule Renderer::Impl::ShaderModuleFor(VulkanShader::VulkanTranslation* 
   const bool simplify_shader = REXCVAR_GET(gh3_native_shader_simplify);
   const bool optimize_shader = REXCVAR_GET(gh3_native_spirv_opt);
   const bool fast_math = REXCVAR_GET(gh3_native_shader_fast_math);
-  if (!simplify_shader && !optimize_shader && !fast_math) {
+  const bool implicit_lod = REXCVAR_GET(gh3_native_shader_implicit_lod);
+  if (!simplify_shader && !optimize_shader && !fast_math && !implicit_lod) {
     return translation->GetOrCreateShaderModule();
   }
   {
@@ -2727,8 +2732,9 @@ VkShaderModule Renderer::Impl::ShaderModuleFor(VulkanShader::VulkanTranslation* 
   bool changed = false;
   // A partir da segunda abertura o resultado vem do SD: sem simplificar nem otimizar de novo.
   const uint64_t cache_key =
-      spirv_cache_dir.empty() ? 0
-                              : spirv_cache::Key(binary, simplify_shader, optimize_shader, fast_math);
+      spirv_cache_dir.empty()
+          ? 0
+          : spirv_cache::Key(binary, simplify_shader, optimize_shader, fast_math, implicit_lod);
   bool from_cache = false;
   if (cache_key) {
     std::vector<uint32_t> cached;
@@ -2739,8 +2745,9 @@ VkShaderModule Renderer::Impl::ShaderModuleFor(VulkanShader::VulkanTranslation* 
       spirv_cache_hits.fetch_add(1, std::memory_order_relaxed);
     }
   }
-  if (!from_cache && (simplify_shader || fast_math)) {
-    const shader_simplify::Outcome outcome = shader_simplify::Simplify(binary, fast_math);
+  if (!from_cache && (simplify_shader || fast_math || implicit_lod)) {
+    const shader_simplify::Outcome outcome =
+        shader_simplify::Simplify(binary, fast_math, implicit_lod);
     {
       std::lock_guard<std::mutex> lock(spirv_opt_stats_mutex);
       shader_simplify_stats.Add(outcome);
@@ -6979,7 +6986,7 @@ void Renderer::InitializeDriverCache(const std::filesystem::path& cache_root,
   // simplificação muda o SPIR-V que o driver compila, então o cache antigo não é reaproveitado.
   const uint32_t cache_version = prewarm::CacheVersion(
       REXCVAR_GET(gh3_native_spirv_opt), REXCVAR_GET(gh3_native_shader_simplify),
-      REXCVAR_GET(gpu_specialize_texture_signs), false,
+      REXCVAR_GET(gpu_specialize_texture_signs), REXCVAR_GET(gh3_native_shader_implicit_lod),
       REXCVAR_GET(gh3_native_shader_fast_math));
   im.cache_version_ = cache_version;
   im.driver_cache_path = directory / fmt::format("native-{:08X}-{:08X}-{:08X}-{:08X}-{:04X}.cache",
@@ -7133,11 +7140,12 @@ std::string Renderer::TakeShaderSimplifyReport() {
   }
   return fmt::format(
       "shader simplify: {} shaders, {} max/min as copies, {} texture queries reused, "
-      "{} branches merged, {} exact-muls collapsed, {} NoContraction stripped "
-      "({:.1f}% fewer words, {} fallbacks)",
+      "{} branches merged, {} exact-muls collapsed, {} NoContraction stripped, "
+      "{} implicit-lod ({:.1f}% fewer words, {} fallbacks)",
       impl_->shader_simplify_stats.modules, impl_->shader_simplify_stats.max_min,
       impl_->shader_simplify_stats.texture_queries, impl_->shader_simplify_stats.branches,
       impl_->shader_simplify_stats.exact_muls, impl_->shader_simplify_stats.no_contraction,
+      impl_->shader_simplify_stats.implicit_lod,
       impl_->shader_simplify_stats.FewerWordsPercent(), impl_->shader_simplify_stats.fallbacks);
 }
 
