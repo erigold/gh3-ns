@@ -1425,8 +1425,11 @@ void TextureCache::MarkResolveRead(uint32_t address) {
   dest.consecutive_unread_resolves = 0;
   dest.last_ordinal_read = true;
   if (dest.last_ordinal < ResolveDestination::kMaxResolveOrdinals) {
-    dest.ordinal_ever_read[dest.last_ordinal] = true;
     dest.ordinal_unread_streak[dest.last_ordinal] = 0;
+    if (dest.last_ordinal_skipped) {
+      dest.ordinal_cooldown[dest.last_ordinal] = 300;
+      dest.last_ordinal_skipped = false;
+    }
   }
 }
 
@@ -1438,7 +1441,11 @@ void TextureCache::EndFrameResolveOrdinals() {
       if (dest.last_ordinal_read) {
         dest.ordinal_unread_streak[dest.last_ordinal] = 0;
       } else if (!dest.last_ordinal_skipped) {
-        ++dest.ordinal_unread_streak[dest.last_ordinal];
+        if (dest.ordinal_cooldown[dest.last_ordinal] > 0) {
+          --dest.ordinal_cooldown[dest.last_ordinal];
+        } else {
+          ++dest.ordinal_unread_streak[dest.last_ordinal];
+        }
       }
     }
     dest.last_ordinal = UINT32_MAX;

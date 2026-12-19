@@ -5981,7 +5981,11 @@ void Renderer::Impl::Resolve() {
             if (dest->last_ordinal_read) {
               dest->ordinal_unread_streak[dest->last_ordinal] = 0;
             } else if (!dest->last_ordinal_skipped) {
-              ++dest->ordinal_unread_streak[dest->last_ordinal];
+              if (dest->ordinal_cooldown[dest->last_ordinal] > 0) {
+                --dest->ordinal_cooldown[dest->last_ordinal];
+              } else {
+                ++dest->ordinal_unread_streak[dest->last_ordinal];
+              }
             }
           }
           uint32_t ord = 0;
@@ -5996,8 +6000,8 @@ void Renderer::Impl::Resolve() {
           dest->last_ordinal_read = false;
           dest->last_ordinal_skipped = false;
           if (REXCVAR_GET(gh3_native_skip_dead_ordinal_resolves) &&
-              ord < ResolveDestination::kMaxResolveOrdinals && !dest->ordinal_ever_read[ord] &&
-              dest->ordinal_unread_streak[ord] >= 16) {
+              ord < ResolveDestination::kMaxResolveOrdinals && dest->ordinal_cooldown[ord] == 0 &&
+              dest->ordinal_unread_streak[ord] >= 30) {
             dest->last_ordinal_skipped = true;
             dest->last_resolve_valid = false;
             ++d5_dead_ordinal_resolves_skipped;

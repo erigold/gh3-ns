@@ -109,7 +109,7 @@ struct ResolveDestination {
   uint32_t last_ordinal = UINT32_MAX;
   bool last_ordinal_read = false;
   bool last_ordinal_skipped = false;
-  bool ordinal_ever_read[kMaxResolveOrdinals] = {};
+  uint32_t ordinal_cooldown[kMaxResolveOrdinals] = {};
   uint32_t ordinal_unread_streak[kMaxResolveOrdinals] = {};
 };
 
