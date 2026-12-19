@@ -165,6 +165,13 @@ REXCVAR_DEFINE_BOOL(gh3_native_skip_unread_resolves, true, "GH3",
                     "D5.2-B: skip color resolves to destinations never read across 8+ consecutive "
                     "frames (e.g., bloom-skipped 0x0BEEC000 and unused crowd mip targets); "
                     "immediately re-arms if ever sampled");
+REXCVAR_DEFINE_BOOL(gh3_native_skip_dead_ordinal_resolves, true, "GH3",
+                    "D5.2-C: skip per-frame resolve ordinals never read across 16+ consecutive "
+                    "frames (e.g., 1 dead bloom resolve out of 3 per frame to 0x089C8000); "
+                    "permanently re-arms for that ordinal if ever sampled");
+REXCVAR_DEFINE_BOOL(gh3_native_direct_shadow_depth, true, "GH3",
+                    "D5.2-D: size float24 shadow depth targets (1040->1024, 560->512) to exact "
+                    "resolve dimensions and sample them directly in-place without depth_to_float");
 REXCVAR_DEFINE_BOOL(gh3_native_async_pipelines, true, "GH3",
                     "Native renderer: compile new pipelines on a worker thread and skip the "
                     "draws that need them until they are ready, instead of stalling the frame");
@@ -440,6 +447,8 @@ struct RenderTarget {
   uint64_t write_gen = 1;
   // D5.2-A: cached swizzled 2D color views for zero-copy Swap() directly from this target.
   std::unordered_map<uint32_t, VkImageView> swizzled_views;
+  // D5.2-D: guest address currently sampling this depth RT directly (0 = none).
+  uint32_t direct_depth_addr = 0;
 };
 
 // The attachments of a rendering scope: color 0-3 and depth.
@@ -663,6 +672,8 @@ struct Renderer::Impl {
   uint64_t d5_direct_fb_swaps = 0;
   uint64_t d5_deferred_fb_flushes = 0;
   uint64_t d5_unread_resolves_skipped = 0;
+  uint64_t d5_dead_ordinal_resolves_skipped = 0;
+  uint64_t d5_direct_depth_resolves = 0;
   void FlushDeferredFrontbufferResolve(const RenderTarget* written_rt = nullptr,
                                        uint32_t read_addr = 0);
   bool CreateDepthConversion();
@@ -1032,6 +1043,9 @@ struct Renderer::Impl {
     VkImage view_images[24] = {};
     uint32_t texture_count = 0;
     void* textures[24] = {};
+    // D5.2-C: resolve destination addresses referenced by this draw's bindings (tracked even on tb_hit).
+    uint32_t resolve_addr_count = 0;
+    uint32_t resolve_addrs[8] = {};
   };
   FlatMap64<TextureBindings> tb_cache;
 
@@ -3748,6 +3762,21 @@ void Renderer::Impl::SyncSceneTarget(RenderTarget* target) {
 
 RenderTarget* Renderer::Impl::CreateOrGetRenderTarget(const RenderTargetKey& key, uint32_t min_height) {
   min_height = std::clamp(min_height, 16u, 2048u);
+  // D5.2-D: float24 shadow map targets have EDRAM pitch rounded up to 80px tiles (1040 for 1024,
+  // 560 for 512) and are always rendered/resolved at 1024x1024 and 512x512. Sizing them to exact
+  // resolve dimensions allows zero-copy in-place depth sampling without depth_to_float compute.
+  uint32_t direct_shadow_dim = 0;
+  if (REXCVAR_GET(gh3_native_direct_shadow_depth) && key.is_depth && !key.alias_msaa && !key.msaa &&
+      key.base_tiles == 0 && DepthFormatFor(key.format) == VK_FORMAT_D32_SFLOAT) {
+    if (key.pitch == 1040) {
+      direct_shadow_dim = 1024;
+    } else if (key.pitch == 560) {
+      direct_shadow_dim = 512;
+    }
+    if (direct_shadow_dim) {
+      min_height = direct_shadow_dim;
+    }
+  }
   // T24: um alias 4x com o scissor default (8192) pede 2048 linhas, mas o alvo 1x que ele espelha
   // tem a altura real (180-720). Capar o alias a essa altura corta o passe sem mudar o que aparece:
   // o blit do alias (SyncAliasTarget) só usa as primeiras full/2 linhas.
@@ -3789,8 +3818,8 @@ RenderTarget* Renderer::Impl::CreateOrGetRenderTarget(const RenderTargetKey& key
   }
   auto rt = std::make_unique<RenderTarget>();
   rt->key = key;
-  rt->width = std::max(key.pitch, 1u);
-  rt->height = rex::align(min_height, 16u);
+  rt->width = direct_shadow_dim ? direct_shadow_dim : std::max(key.pitch, 1u);
+  rt->height = direct_shadow_dim ? direct_shadow_dim : rex::align(min_height, 16u);
   if (scaled) {
     rt->width = scene::ScaledSize(scene_scale, rt->width);
     rt->height = scene::ScaledSize(scene_scale, rt->height);
@@ -3906,6 +3935,10 @@ RenderTarget* Renderer::Impl::CreateOrGetRenderTarget(const RenderTargetKey& key
     // Destroyed once this frame is done on the GPU (waiting for idle here
     // was a visible hitch).
     FlushDeferredFrontbufferResolve(old, 0);
+    if (old->direct_depth_addr) {
+      textures.UnbindDirectDepth(old->image);
+      old->direct_depth_addr = 0;
+    }
     std::vector<VkImageView> old_extra;
     old_extra.reserve(old->swizzled_views.size());
     for (auto& [sk, sv] : old->swizzled_views) old_extra.push_back(sv);
@@ -4167,6 +4200,19 @@ bool Renderer::Impl::BeginPass(const PassTargets& targets, uint32_t wanted_heigh
     EndPass();
   }
   FlushResolveBarrier();
+  if (targets.depth && targets.depth->direct_depth_addr) {
+    // D5.2-D: serialize previous frame's shadow map shader reads before next frame writes/clears.
+    VkMemoryBarrier from_sample = {
+        VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_READ_BIT,
+        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
+    dfn().vkCmdPipelineBarrier(
+        cmd(), VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0, 1, &from_sample, 0, nullptr, 0, nullptr);
+    targets.depth->direct_depth_addr = 0;
+  }
   pass = targets;
   VkRenderingAttachmentInfo colors[4] = {};
   uint32_t color_count = 0;
@@ -5329,9 +5375,21 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
                                          (uint32_t(binding.is_signed) << 7) | (stage << 8);
           VkImage traced_image = textures.TextureImage(slot_texture);
           if (traced_image == VK_NULL_HANDLE && info.imageView != VK_NULL_HANDLE) {
-            const auto* destination = textures.FindResolveDestination(
-                r.GetTextureFetch(binding.fetch_constant).base_address << 12);
-            if (destination) traced_image = destination->image;
+            const uint32_t fetch_addr = r.GetTextureFetch(binding.fetch_constant).base_address << 12;
+            const auto* destination = textures.FindResolveDestination(fetch_addr);
+            if (destination) {
+              traced_image = destination->image;
+              if (tb.resolve_addr_count < 8) {
+                bool dup = false;
+                for (uint32_t ri = 0; ri < tb.resolve_addr_count; ++ri) {
+                  if (tb.resolve_addrs[ri] == destination->address) {
+                    dup = true;
+                    break;
+                  }
+                }
+                if (!dup) tb.resolve_addrs[tb.resolve_addr_count++] = destination->address;
+              }
+            }
           }
           tb.view_images[tb.view_count] = traced_image;
         }
@@ -5414,6 +5472,9 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
     // Only the slots these bindings read are cleared: another draw's
     // bindings may still need to see the others as written.
     owner->texture_fetch_dirty_ &= ~tb.slots;
+  }
+  for (uint32_t ri = 0; ri < tb.resolve_addr_count; ++ri) {
+    textures.MarkResolveRead(tb.resolve_addrs[ri]);
   }
 
   // System constants come from the render state, the texture fetch
@@ -5779,39 +5840,52 @@ void Renderer::Impl::Resolve() {
   // profundidade (os words de memória não existiriam).
   bool handed_off = false;
   if (copy && is_depth) {
-    ownership::Rect orect{host_rect[0], host_rect[1], host_rect[2], host_rect[3]};
-    ownership::Source osrc;
-    osrc.width = source->width;
-    osrc.height = source->height;
-    osrc.samples = 1u << msaa;
-    osrc.depth = true;
-    osrc.holds_content = source->content_address == 0;
-    ownership::Destination odst;
-    odst.width = dest_width;
-    odst.height = dest_height;
-    odst.format = uint32_t(source->format);
-    ownership::Decision decision =
-        REXCVAR_GET(gh3_native_resolve_swap)
-            ? ownership::Decide(orect, uint32_t(source->format), osrc, odst)
-            : ownership::Decision::kCopy;
-    if (decision == ownership::Decision::kHandOff &&
-        !textures.WantsDepthWords(dest_base & 0x1FFFFFFF) &&
-        HandOffDepthImage(source, dest_base & 0x1FFFFFFF)) {
+    const uint32_t dst_addr = dest_base & 0x1FFFFFFF;
+    if (REXCVAR_GET(gh3_native_direct_shadow_depth) && !scaled && !msaa && x0 == 0 && y0 == 0 &&
+        width == source->width && height == source->height &&
+        source->format == VK_FORMAT_D32_SFLOAT && !textures.WantsDepthWords(dst_addr) &&
+        textures.BindDirectDepth(dst_addr, width, height, source->format,
+                                 uint32_t(xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR), source->image)) {
+      // D5.2-D: zero-copy in-place depth sampling (no depth_to_float compute dispatch).
       handed_off = true;
-      static bool handoff_logged = false;
-      if (!handoff_logged) {
-        handoff_logged = true;
-        REXLOG_INFO("[native] resolve ownership: handed off {:08X} ({}x{}) without copying",
-                    dest_base & 0x1FFFFFFF, source->width, source->height);
-      }
-      ownership::Count(resolve_ownership, decision,
-                       uint64_t(source->width) * source->height * 4);
+      source->direct_depth_addr = dst_addr;
       resolve_barrier_pending = true;
+      ++d5_direct_depth_resolves;
     } else {
-      ownership::Count(resolve_ownership,
-                       decision == ownership::Decision::kHandOff ? ownership::Decision::kCopy
-                                                                 : decision,
-                       0);
+      ownership::Rect orect{host_rect[0], host_rect[1], host_rect[2], host_rect[3]};
+      ownership::Source osrc;
+      osrc.width = source->width;
+      osrc.height = source->height;
+      osrc.samples = 1u << msaa;
+      osrc.depth = true;
+      osrc.holds_content = source->content_address == 0;
+      ownership::Destination odst;
+      odst.width = dest_width;
+      odst.height = dest_height;
+      odst.format = uint32_t(source->format);
+      ownership::Decision decision =
+          REXCVAR_GET(gh3_native_resolve_swap)
+              ? ownership::Decide(orect, uint32_t(source->format), osrc, odst)
+              : ownership::Decision::kCopy;
+      if (decision == ownership::Decision::kHandOff &&
+          !textures.WantsDepthWords(dst_addr) &&
+          HandOffDepthImage(source, dst_addr)) {
+        handed_off = true;
+        static bool handoff_logged = false;
+        if (!handoff_logged) {
+          handoff_logged = true;
+          REXLOG_INFO("[native] resolve ownership: handed off {:08X} ({}x{}) without copying",
+                      dst_addr, source->width, source->height);
+        }
+        ownership::Count(resolve_ownership, decision,
+                         uint64_t(source->width) * source->height * 4);
+        resolve_barrier_pending = true;
+      } else {
+        ownership::Count(resolve_ownership,
+                         decision == ownership::Decision::kHandOff ? ownership::Decision::kCopy
+                                                                   : decision,
+                         0);
+      }
     }
   }
   bool did_copy = false;
@@ -5898,6 +5972,41 @@ void Renderer::Impl::Resolve() {
         ++d5_unread_resolves_skipped;
         dest->last_resolve_valid = false;
       } else {
+        // D5.2-C: track per-frame resolve ordinal for live color destinations (e.g. 0x089C8000).
+        bool skip_dead_ordinal = false;
+        if (!scaled && !msaa && !is_depth && !copy_control.color_clear_enable &&
+            !copy_control.depth_clear_enable && dest->sized.empty() &&
+            !known_frontbuffers.count(dest_base & 0x1FFFFFFF)) {
+          if (dest->last_ordinal < ResolveDestination::kMaxResolveOrdinals) {
+            if (dest->last_ordinal_read) {
+              dest->ordinal_unread_streak[dest->last_ordinal] = 0;
+            } else if (!dest->last_ordinal_skipped) {
+              ++dest->ordinal_unread_streak[dest->last_ordinal];
+            }
+          }
+          uint32_t ord = 0;
+          if (dest->frame_resolve_epoch == frame) {
+            ord = dest->frame_resolve_ordinal++;
+          } else {
+            dest->frame_resolve_epoch = frame;
+            dest->frame_resolve_ordinal = 1;
+            ord = 0;
+          }
+          dest->last_ordinal = ord;
+          dest->last_ordinal_read = false;
+          dest->last_ordinal_skipped = false;
+          if (REXCVAR_GET(gh3_native_skip_dead_ordinal_resolves) &&
+              ord < ResolveDestination::kMaxResolveOrdinals && !dest->ordinal_ever_read[ord] &&
+              dest->ordinal_unread_streak[ord] >= 16) {
+            dest->last_ordinal_skipped = true;
+            dest->last_resolve_valid = false;
+            ++d5_dead_ordinal_resolves_skipped;
+            skip_dead_ordinal = true;
+          }
+        }
+        if (skip_dead_ordinal) {
+          // Dead ordinal (0 reads across 16+ consecutive frames, never read at this ordinal).
+        } else {
         did_copy = true;
         dest->last_resolve_valid = false;
         if (scaled) {
@@ -6101,6 +6210,7 @@ void Renderer::Impl::Resolve() {
           dest->last_resolve_swizzle = host_swizzle;
         }
         textures.CopyToSized(*dest, c);
+        }
       }
     }
   }
@@ -6264,9 +6374,11 @@ void Renderer::Impl::Resolve() {
   if (frame >= d3_last_log_frame + 300) {
     d3_last_log_frame = frame;
     REXLOG_INFO("[native] D3 EDRAM: direct_alias_clears={} unmodified_resolves_skipped={} | "
-                "D5 resolves: direct_fb_swaps={} deferred_fb_flushes={} unread_skipped={}",
+                "D5 resolves: direct_fb_swaps={} deferred_fb_flushes={} unread_skipped={} "
+                "dead_ord_skipped={} direct_depth={}",
                 d3_direct_alias_clears, d3_unmodified_resolves_skipped, d5_direct_fb_swaps,
-                d5_deferred_fb_flushes, d5_unread_resolves_skipped);
+                d5_deferred_fb_flushes, d5_unread_resolves_skipped,
+                d5_dead_ordinal_resolves_skipped, d5_direct_depth_resolves);
   }
 }
 
@@ -6595,6 +6707,7 @@ void Renderer::Impl::Swap(rex::ui::Presenter* presenter, uint32_t frontbuffer, u
   PollCompleted();
   DrainPrewarm();
   ProfileReport();
+  textures.EndFrameResolveOrdinals();
   textures.BeginFrame(frame, completed_frame);
   FreeRetiredSetPools();
   for (auto it = retired_render_targets.begin(); it != retired_render_targets.end();) {

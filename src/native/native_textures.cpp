@@ -1022,7 +1022,11 @@ void TextureCache::Shutdown() {
     std::vector<VkImageView> views;
     if (dest->view) views.push_back(dest->view);
     for (auto& [k, v] : dest->texture_views) views.push_back(v);
-    im.DestroyNow(dest->image, dest->memory, views);
+    if (dest->borrowed_direct) {
+      im.DestroyNow(VK_NULL_HANDLE, VK_NULL_HANDLE, views);
+    } else {
+      im.DestroyNow(dest->image, dest->memory, views);
+    }
     for (auto& sized : dest->sized) {
       std::vector<VkImageView> sized_views;
       for (auto& [k, v] : sized->views) sized_views.push_back(v);
@@ -1280,7 +1284,11 @@ ResolveDestination* TextureCache::BindBorrowedDepth(uint32_t address, uint32_t w
     std::vector<VkImageView> views;
     if (old.view) views.push_back(old.view);
     for (auto& [k, v] : old.texture_views) views.push_back(v);
-    im.Retire(old.image, old.memory, std::move(views), im.frame);
+    if (old.borrowed_direct) {
+      im.Retire(VK_NULL_HANDLE, VK_NULL_HANDLE, std::move(views), im.frame);
+    } else {
+      im.Retire(old.image, old.memory, std::move(views), im.frame);
+    }
     for (auto& sized : old.sized) {
       std::vector<VkImageView> sized_views;
       for (auto& [k, v] : sized->views) sized_views.push_back(v);
@@ -1332,6 +1340,113 @@ ResolveDestination* TextureCache::BindBorrowedDepth(uint32_t address, uint32_t w
   return result;
 }
 
+ResolveDestination* TextureCache::BindDirectDepth(uint32_t address, uint32_t width,
+                                                  uint32_t height, VkFormat format,
+                                                  uint32_t host_swizzle, VkImage image) {
+  Impl& im = *impl_;
+  auto it = im.resolve_destinations.find(address);
+  if (it != im.resolve_destinations.end()) {
+    ResolveDestination& old = *it->second;
+    if (old.borrowed_direct && old.depth && old.image == image && old.width == width &&
+        old.height == height && old.format == format) {
+      old.host_swizzle = host_swizzle;
+      old.last_written_frame = im.frame;
+      return &old;
+    }
+    std::vector<VkImageView> views;
+    if (old.view) views.push_back(old.view);
+    for (auto& [k, v] : old.texture_views) views.push_back(v);
+    if (old.borrowed_direct) {
+      im.Retire(VK_NULL_HANDLE, VK_NULL_HANDLE, std::move(views), im.frame);
+    } else {
+      im.Retire(old.image, old.memory, std::move(views), im.frame);
+    }
+    for (auto& sized : old.sized) {
+      std::vector<VkImageView> sized_views;
+      for (auto& [k, v] : sized->views) sized_views.push_back(v);
+      im.Retire(sized->image, sized->memory, std::move(sized_views), im.frame);
+    }
+    im.resolve_destinations.erase(it);
+  }
+  auto dest = std::make_unique<ResolveDestination>();
+  dest->address = address;
+  dest->width = width;
+  dest->height = height;
+  dest->format = format;
+  dest->depth = true;
+  dest->borrowed_direct = true;
+  dest->host_swizzle = host_swizzle;
+  dest->last_written_frame = im.frame;
+  dest->image = image;
+  dest->memory = VK_NULL_HANDLE;
+  dest->view = VK_NULL_HANDLE;
+  im.memo.clear();
+  ++im.answers_epoch;
+  ResolveDestination* result = dest.get();
+  im.resolve_destinations.emplace(address, std::move(dest));
+  return result;
+}
+
+void TextureCache::UnbindDirectDepth(VkImage image) {
+  if (!image) return;
+  Impl& im = *impl_;
+  bool removed = false;
+  for (auto it = im.resolve_destinations.begin(); it != im.resolve_destinations.end();) {
+    ResolveDestination& dest = *it->second;
+    if (dest.borrowed_direct && dest.image == image) {
+      std::vector<VkImageView> views;
+      if (dest.view) views.push_back(dest.view);
+      for (auto& [k, v] : dest.texture_views) views.push_back(v);
+      im.Retire(VK_NULL_HANDLE, VK_NULL_HANDLE, std::move(views), im.frame);
+      for (auto& sized : dest.sized) {
+        std::vector<VkImageView> sized_views;
+        for (auto& [k, v] : sized->views) sized_views.push_back(v);
+        im.Retire(sized->image, sized->memory, std::move(sized_views), im.frame);
+      }
+      it = im.resolve_destinations.erase(it);
+      removed = true;
+    } else {
+      ++it;
+    }
+  }
+  if (removed) {
+    im.memo.clear();
+    ++im.answers_epoch;
+  }
+}
+
+void TextureCache::MarkResolveRead(uint32_t address) {
+  Impl& im = *impl_;
+  auto it = im.resolve_destinations.find(address);
+  if (it == im.resolve_destinations.end()) return;
+  ResolveDestination& dest = *it->second;
+  dest.ever_read = true;
+  dest.ever_sampled_by_draw = true;
+  dest.consecutive_unread_resolves = 0;
+  dest.last_ordinal_read = true;
+  if (dest.last_ordinal < ResolveDestination::kMaxResolveOrdinals) {
+    dest.ordinal_ever_read[dest.last_ordinal] = true;
+    dest.ordinal_unread_streak[dest.last_ordinal] = 0;
+  }
+}
+
+void TextureCache::EndFrameResolveOrdinals() {
+  Impl& im = *impl_;
+  for (auto& [addr, dp] : im.resolve_destinations) {
+    ResolveDestination& dest = *dp;
+    if (dest.last_ordinal < ResolveDestination::kMaxResolveOrdinals) {
+      if (dest.last_ordinal_read) {
+        dest.ordinal_unread_streak[dest.last_ordinal] = 0;
+      } else if (!dest.last_ordinal_skipped) {
+        ++dest.ordinal_unread_streak[dest.last_ordinal];
+      }
+    }
+    dest.last_ordinal = UINT32_MAX;
+    dest.last_ordinal_read = false;
+    dest.last_ordinal_skipped = false;
+  }
+}
+
 ResolveDestination* TextureCache::GetResolveDestination(uint32_t address, uint32_t width,
                                                         uint32_t height, VkFormat format,
                                                         uint32_t host_swizzle,
@@ -1342,7 +1457,8 @@ ResolveDestination* TextureCache::GetResolveDestination(uint32_t address, uint32
   auto it = im.resolve_destinations.find(address);
   if (it != im.resolve_destinations.end()) {
     ResolveDestination& dest = *it->second;
-    if (dest.width >= width && dest.height >= height && dest.format == format) {
+    if (!dest.borrowed_direct && dest.width >= width && dest.height >= height &&
+        dest.format == format) {
       if (dest.host_swizzle != host_swizzle) {
         dest.host_swizzle = host_swizzle;
       }
@@ -1354,7 +1470,11 @@ ResolveDestination* TextureCache::GetResolveDestination(uint32_t address, uint32
     std::vector<VkImageView> views;
     if (dest.view) views.push_back(dest.view);
     for (auto& [k, v] : dest.texture_views) views.push_back(v);
-    im.Retire(dest.image, dest.memory, std::move(views), im.frame);
+    if (dest.borrowed_direct) {
+      im.Retire(VK_NULL_HANDLE, VK_NULL_HANDLE, std::move(views), im.frame);
+    } else {
+      im.Retire(dest.image, dest.memory, std::move(views), im.frame);
+    }
     for (auto& sized : dest.sized) {
       std::vector<VkImageView> sized_views;
       for (auto& [k, v] : sized->views) sized_views.push_back(v);
