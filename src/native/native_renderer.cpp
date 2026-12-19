@@ -2279,7 +2279,7 @@ bool Renderer::Impl::ComputeColorCopy(VkCommandBuffer c, VkImageView source, VkI
                                 0, nullptr);
   dfn().vkCmdPushConstants(c, copy_color_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params),
                            params);
-  dfn().vkCmdDispatch(c, (width + 31) / 32, (height + 7) / 8, 1);
+  dfn().vkCmdDispatch(c, (width + 7) / 8, (height + 7) / 8, 1);
   if (emit_after_barrier) {
     VkMemoryBarrier after = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
                              VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
@@ -5955,7 +5955,7 @@ void Renderer::Impl::Resolve() {
                                             1, &set, 0, nullptr);
               dfn().vkCmdPushConstants(c, depth_copy_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                                        sizeof(params), params);
-              dfn().vkCmdDispatch(c, (width + 31) / 32, (height + 7) / 8, 1);
+              dfn().vkCmdDispatch(c, (width + 7) / 8, (height + 7) / 8, 1);
             }
             if (!tight_barriers) {
               // Readers: the draws, CopyToSized below, and the next depth test.
