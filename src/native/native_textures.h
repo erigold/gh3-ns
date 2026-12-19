@@ -85,6 +85,17 @@ struct ResolveDestination {
     bool filled = false;
   };
   std::vector<std::unique_ptr<Sized>> sized;
+  // D3-B: exact provenance of last non-scaled resolve copy written into this destination.
+  bool last_resolve_valid = false;
+  bool last_resolve_is_depth = false;
+  VkImage last_resolve_src_image = VK_NULL_HANDLE;
+  uint64_t last_resolve_src_gen = 0;
+  int32_t last_resolve_x0 = 0;
+  int32_t last_resolve_y0 = 0;
+  uint32_t last_resolve_w = 0;
+  uint32_t last_resolve_h = 0;
+  VkFormat last_resolve_format = VK_FORMAT_UNDEFINED;
+  uint32_t last_resolve_swizzle = 0;
 };
 
 struct TextureCacheStats {

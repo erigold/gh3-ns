@@ -149,6 +149,15 @@ REXCVAR_DEFINE_BOOL(gh3_native_alias_cap, true, "GH3",
                     "Cap a full-EDRAM 4x alias draw to half the EDRAM rows: the game clears its 1x "
                     "target through the alias, and the default 8192 scissor used to make the shared "
                     "1280 target 2048 rows tall");
+REXCVAR_DEFINE_BOOL(gh3_native_edram_direct_alias_clear, true, "GH3",
+                    "D3-A: route verified full-surface 4x/2x alias clear-draws directly onto the 1x "
+                    "EDRAM target, eliminating alias BlitTarget copies and ALL_COMMANDS barriers");
+REXCVAR_DEFINE_BOOL(gh3_native_skip_unmodified_resolve, true, "GH3",
+                    "D3-B: skip redundant non-scaled resolves when source RenderTarget write_gen "
+                    "and destination parameters match the already-resident ResolveDestination");
+REXCVAR_DEFINE_BOOL(gh3_native_tight_resolve_barriers, true, "GH3",
+                    "D3-C: omit redundant transfer barrier before compute resolves and defer "
+                    "post-compute resolve visibility to FlushResolveBarrier / to_clear / CopyToSized");
 REXCVAR_DEFINE_BOOL(gh3_native_async_pipelines, true, "GH3",
                     "Native renderer: compile new pipelines on a worker thread and skip the "
                     "draws that need them until they are ready, instead of stalling the frame");
@@ -413,6 +422,8 @@ struct RenderTarget {
   // F3.3: endereço do destino que ficou com a imagem deste alvo (0 = o conteúdo está aqui). Enquanto
   // não for zero, o alvo tem uma imagem nova e vazia; o conteúdo volta por cópia antes de escrevê-lo.
   uint32_t content_address = 0;
+  // D3-B: monotonic generation incremented on every write/clear/blit/restore into this target.
+  uint64_t write_gen = 1;
 };
 
 // The attachments of a rendering scope: color 0-3 and depth.
@@ -615,7 +626,11 @@ struct Renderer::Impl {
   VkPipelineLayout copy_color_layout = VK_NULL_HANDLE;
   VkPipeline copy_color_pipeline = VK_NULL_HANDLE;
   bool ComputeColorCopy(VkCommandBuffer c, VkImageView source, VkImageView dest, int32_t sx,
-                        int32_t sy, int32_t dx, int32_t dy, uint32_t width, uint32_t height);
+                        int32_t sy, int32_t dx, int32_t dy, uint32_t width, uint32_t height,
+                        bool emit_after_barrier = true);
+  uint64_t d3_direct_alias_clears = 0;
+  uint64_t d3_unmodified_resolves_skipped = 0;
+  uint64_t d3_last_log_frame = 0;
   bool CreateDepthConversion();
 
   // GPU time by render pass and resolve (gh3_native_gpu_profile): on one
@@ -2195,7 +2210,7 @@ bool Renderer::Impl::CreateDepthConversion() {
 
 bool Renderer::Impl::ComputeColorCopy(VkCommandBuffer c, VkImageView source, VkImageView dest,
                                       int32_t sx, int32_t sy, int32_t dx, int32_t dy,
-                                      uint32_t width, uint32_t height) {
+                                      uint32_t width, uint32_t height, bool emit_after_barrier) {
   if (!copy_color_pipeline || !width || !height) return false;
   VkDescriptorSet set = AllocateSet(depth_copy_set_layout);
   if (!set) return false;
@@ -2231,17 +2246,19 @@ bool Renderer::Impl::ComputeColorCopy(VkCommandBuffer c, VkImageView source, VkI
   dfn().vkCmdPushConstants(c, copy_color_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params),
                            params);
   dfn().vkCmdDispatch(c, (width + 7) / 8, (height + 7) / 8, 1);
-  VkMemoryBarrier after = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                           VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
-                           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT |
-                               VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
-                               VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT};
-  dfn().vkCmdPipelineBarrier(
-      c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-      VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
-          VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-      0, 1, &after, 0, nullptr, 0, nullptr);
+  if (emit_after_barrier) {
+    VkMemoryBarrier after = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                             VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
+                             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+                                 VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT};
+    dfn().vkCmdPipelineBarrier(
+        c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+            VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        0, 1, &after, 0, nullptr, 0, nullptr);
+  }
   return true;
 }
 
@@ -3176,7 +3193,7 @@ void Renderer::Impl::BlitTarget(RenderTarget* source, RenderTarget* target, int3
   VkMemoryBarrier before = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
                             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                                 VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
-                                VK_ACCESS_TRANSFER_WRITE_BIT,
+                                VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                             VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
   dfn().vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
                              1, &before, 0, nullptr, 0, nullptr);
@@ -3192,6 +3209,7 @@ void Renderer::Impl::BlitTarget(RenderTarget* source, RenderTarget* target, int3
   blit.dstOffsets[1] = {dst_w, dst_h, 1};
   vkCmdBlitImage(c, source->image, VK_IMAGE_LAYOUT_GENERAL, target->image,
                  VK_IMAGE_LAYOUT_GENERAL, 1, &blit, filter);
+  ++target->write_gen;
   VkMemoryBarrier after = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT,
                            VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
                                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
@@ -4015,7 +4033,9 @@ void Renderer::Impl::RestoreTargetContent(RenderTarget* rt) {
   ++resolve_ownership.restores;
   resolve_ownership.restore_bytes += uint64_t(rt->width) * rt->height * 4;
   EndPass();
+  FlushResolveBarrier();
   VkCommandBuffer c = cmd();
+  ++rt->write_gen;
   const VkImageAspectFlags aspect =
       HasStencil(rt->format) ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT
                              : VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT);
@@ -4447,7 +4467,34 @@ bool Renderer::Impl::BuildDrawSetup(uint32_t initiator_value) {
   bool depth_used = depth_control.z_enable || depth_control.stencil_enable;
   // The guest's sample count sizes the EDRAM below; the host's keys the targets.
   uint32_t guest_msaa = uint32_t(surface_info.msaa_samples);
-  const edram::Surface surface = SurfaceFor(surface_info);
+  bool direct_alias_clear = false;
+  if (REXCVAR_GET(gh3_native_edram_direct_alias_clear) && !msaa_as_samples && !multisample &&
+      guest_msaa >= 1 && guest_type == xenos::PrimitiveType::kRectangleList &&
+      user_clip_planes == 0 && !r.Get<reg::RB_COLORCONTROL>().alpha_test_enable &&
+      (!ps || (!ps->writes_depth() && !ps->kills_pixels()))) {
+    bool depth_ok = !depth_used ||
+                    (depth_control.z_enable && depth_control.z_write_enable &&
+                     depth_control.zfunc == xenos::CompareFunction::kAlways &&
+                     (!depth_control.stencil_enable ||
+                      (depth_control.stencilfunc == xenos::CompareFunction::kAlways &&
+                       depth_control.stencilzpass == xenos::StencilOp::kReplace)));
+    bool color_ok = true;
+    for (uint32_t i = 0; i < 4; ++i) {
+      const uint32_t mask = (color_mask >> (4 * i)) & 0xF;
+      if (!mask) continue;
+      const uint32_t blend = r[reg::RB_BLENDCONTROL::rt_register_indices[i]];
+      if (mask != 0xF || blend != 0x00010001) {
+        color_ok = false;
+        break;
+      }
+    }
+    direct_alias_clear = depth_ok && color_ok;
+  }
+  const edram::Surface surface =
+      direct_alias_clear ? edram::HostSurface(surface_info.surface_pitch, guest_msaa, true, false)
+                         : SurfaceFor(surface_info);
+  const uint32_t effective_alias_msaa = direct_alias_clear ? 0u : AliasMsaa(guest_msaa);
+  if (direct_alias_clear) ++d3_direct_alias_clears;
   uint32_t msaa = surface.msaa;
   draw_util::GetScissor(r, st.scissor);
   st.scissor.offset[0] *= surface.scale_x;
@@ -4466,7 +4513,7 @@ bool Renderer::Impl::BuildDrawSetup(uint32_t initiator_value) {
   }
   // T16: o alvo 1280 com profundidade vai para a imagem escalada (viewport/scissor escalados mais abaixo).
   st.scene_scaled = scene::Enabled(scene_scale) &&
-                    scene::Qualifies(surface.pitch, depth_used, msaa, AliasMsaa(guest_msaa));
+                    scene::Qualifies(surface.pitch, depth_used, msaa, effective_alias_msaa);
   st.needed_height = st.scene_scaled ? scene::ScaledSize(scene_scale, needed_height) : needed_height;
   PassTargets& targets = st.targets;
   for (uint32_t i = 0; i < 4; ++i) {
@@ -4477,7 +4524,7 @@ bool Renderer::Impl::BuildDrawSetup(uint32_t initiator_value) {
     key.pitch = surface.pitch;
     key.format = uint32_t(color_info.color_format);
     key.msaa = msaa;
-    key.alias_msaa = AliasMsaa(guest_msaa);
+    key.alias_msaa = effective_alias_msaa;
     key.scene_scaled = st.scene_scaled;
     // The EDRAM below the base limits how tall the target can be.
     uint32_t pitch_tiles = (surface_info.surface_pitch * (guest_msaa >= 2 ? 2 : 1) + 79) / 80 *
@@ -4489,8 +4536,8 @@ bool Renderer::Impl::BuildDrawSetup(uint32_t initiator_value) {
     // A 4x alias with the default 8192 scissor means "the whole EDRAM": the game uses it to
     // clear the 1x target at pitch 2P. Half the EDRAM rows covers that target (and the stage's
     // explicit 720) without making every pass pay for 2048.
-    if (alias_cap && msaa_as_samples && guest_msaa >= 2 && surface.scale_y > 1 &&
-        st.scissor.extent[1] >= 8192) {
+    if (alias_cap && (msaa_as_samples || direct_alias_clear) && guest_msaa >= 2 &&
+        surface.scale_y > 1 && st.scissor.extent[1] >= 8192) {
       color_height = std::min(color_height, rows / surface.scale_y);
     }
     targets.color[i] = GetRenderTarget(key, color_height);
@@ -4502,14 +4549,19 @@ bool Renderer::Impl::BuildDrawSetup(uint32_t initiator_value) {
     key.pitch = surface.pitch;
     key.format = uint32_t(depth_info.depth_format);
     key.msaa = msaa;
-    key.alias_msaa = AliasMsaa(guest_msaa);
+    key.alias_msaa = effective_alias_msaa;
     key.scene_scaled = st.scene_scaled;
     key.is_depth = 1;
     uint32_t pitch_tiles = (surface_info.surface_pitch * (guest_msaa >= 2 ? 2 : 1) + 79) / 80;
     uint32_t rows = pitch_tiles ? (2048 - std::min(key.base_tiles, 2047u)) / pitch_tiles *
                                       (guest_msaa >= 1 ? 8 : 16) * surface.scale_y
                                 : 2048;
-    targets.depth = GetRenderTarget(key, std::min(needed_height, rows));
+    uint32_t depth_height = std::min(needed_height, rows);
+    if (alias_cap && (msaa_as_samples || direct_alias_clear) && guest_msaa >= 2 &&
+        surface.scale_y > 1 && st.scissor.extent[1] >= 8192) {
+      depth_height = std::min(depth_height, rows / surface.scale_y);
+    }
+    targets.depth = GetRenderTarget(key, depth_height);
   }
   // T24: os draws 1x com scissor explicito revelam a altura real do alvo (180-720). Guardar no
   // alvo para que os draws 4x com scissor default (8192) nao paguem 2048 linhas na proxima volta.
@@ -4533,7 +4585,7 @@ bool Renderer::Impl::BuildDrawSetup(uint32_t initiator_value) {
   if (const RenderTarget* ref_rt = targets.color[0] ? targets.color[0] : targets.depth;
       st.scissor.extent[1] >= 8192 && ref_rt) {
     uint32_t useful = 0;
-    if (guest_msaa == 0 || msaa_as_samples) {
+    if (guest_msaa == 0 || msaa_as_samples || direct_alias_clear) {
       useful = ref_rt->known_1x_height;
     } else {
       RenderTargetKey full_key = ref_rt->key;
@@ -5543,7 +5595,14 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
   ++frame_draw_count;
   ++stats().draws;
   for (RenderTarget* rt : targets.color) {
-    if (rt) rt->last_used_frame = frame;
+    if (rt) {
+      rt->last_used_frame = frame;
+      ++rt->write_gen;
+    }
+  }
+  if (targets.depth) {
+    targets.depth->last_used_frame = frame;
+    ++targets.depth->write_gen;
   }
 }
 
@@ -5693,18 +5752,27 @@ void Renderer::Impl::Resolve() {
                        0);
     }
   }
+  bool did_copy = false;
   if (copy && !handed_off) {
-    VkMemoryBarrier to_transfer = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                                   VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                                       VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
-                                       VK_ACCESS_TRANSFER_WRITE_BIT,
-                                   VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
-    dfn().vkCmdPipelineBarrier(c,
-                               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
-                                   VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
-                                   VK_PIPELINE_STAGE_TRANSFER_BIT,
-                               VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &to_transfer, 0, nullptr,
-                               0, nullptr);
+    const bool tight_barriers = REXCVAR_GET(gh3_native_tight_resolve_barriers);
+    auto emit_to_transfer = [&]() {
+      VkMemoryBarrier to_transfer = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                                         VK_ACCESS_TRANSFER_WRITE_BIT |
+                                         VK_ACCESS_SHADER_WRITE_BIT,
+                                     VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
+      dfn().vkCmdPipelineBarrier(c,
+                                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                     VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                                     VK_PIPELINE_STAGE_TRANSFER_BIT |
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &to_transfer, 0, nullptr,
+                                 0, nullptr);
+    };
+    if (!tight_barriers) {
+      emit_to_transfer();
+    }
     // Sized by what the resolve covers, not by the destination pitch (aligned
     // to 32): textures sample the image across its whole size, and the game
     // samples its full-screen resolves at 1040 wide, where the pitch made the
@@ -5719,179 +5787,229 @@ void Renderer::Impl::Resolve() {
     ResolveDestination* dest = textures.GetResolveDestination(
         dest_base & 0x1FFFFFFF, dest_width, dest_height, dest_format, host_swizzle, c);
     if (dest) {
-      if (scaled) {
-        // Samples drawn as pixels: the resolve averages each pixel's samples,
-        // a linear blit to half the size (or half the height for 2x).
-        if (is_depth) {
-          static bool logged = false;
-          if (!logged) {
-            logged = true;
-            REXLOG_WARN("[native] Depth resolve of a {}x{} multisampled surface not done", width,
-                        height);
-          }
-        } else {
-          VkImageBlit blit = {};
-          blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-          blit.dstSubresource = blit.srcSubresource;
-          blit.srcOffsets[0] = {host_rect[0], host_rect[1], 0};
-          blit.srcOffsets[1] = {host_rect[2], host_rect[1] + int32_t(height * surface.scale_y), 1};
-          blit.dstOffsets[0] = {x0, y0, 0};
-          blit.dstOffsets[1] = {x1, y0 + int32_t(height), 1};
-          vkCmdBlitImage(c, source->image, VK_IMAGE_LAYOUT_GENERAL, dest->image,
-                               VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_LINEAR);
-          textures.CopyToSized(*dest, c);
-        }
-      } else if (is_depth) {
-        // Depth cannot be copied into a color image directly. It goes through
-        // a scratch buffer, where a compute pass makes both forms a game can
-        // read a depth resolve back as: floats, into this R32_SFLOAT image for
-        // k_24_8 fetches, and the words the resolve leaves in Xbox 360
-        // memory, (depth24 << 8) | stencil, into a second image for fetches
-        // as any other format (see TextureCache::kDepthWordsTag). Games read
-        // the stencil byte that way to tell the player from the scene: with
-        // depth alone in every channel, a post effect meant to skip the skater
-        // drew him doubled with a light halo.
-        const uint64_t texels = uint64_t(width) * height;
-        const VkDeviceSize stencil_offset = rex::align(VkDeviceSize(texels * 4), VkDeviceSize(256));
-        const VkDeviceSize packed_offset =
-            rex::align(stencil_offset + VkDeviceSize(texels), VkDeviceSize(256));
-        const bool has_stencil = HasStencil(source->format);
-        const bool unorm_guest = xenos::DepthRenderTargetFormat(source->key.format) ==
-                                 xenos::DepthRenderTargetFormat::kD24S8;
-        if (msaa == 0 && depth_copy_pipeline && source->sample_view &&
-            !textures.WantsDepthWords(dest_base & 0x1FFFFFFF)) {
-          // The usual case: the game samples the resolve only as depth.
-          VkMemoryBarrier to_compute = {
-              VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
-                  VK_ACCESS_SHADER_WRITE_BIT,
-              VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
-          dfn().vkCmdPipelineBarrier(
-              c,
-              VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
-                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
-                  VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &to_compute, 0, nullptr, 0, nullptr);
-          VkDescriptorSet set = AllocateSet(depth_copy_set_layout);
-          if (set) {
-            VkDescriptorImageInfo images[2] = {
-                {VK_NULL_HANDLE, source->sample_view, VK_IMAGE_LAYOUT_GENERAL},
-                {VK_NULL_HANDLE, dest->view, VK_IMAGE_LAYOUT_GENERAL}};
-            VkWriteDescriptorSet writes[2] = {};
-            for (uint32_t i = 0; i < 2; ++i) {
-              writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-              writes[i].dstSet = set;
-              writes[i].dstBinding = i;
-              writes[i].descriptorCount = 1;
-              writes[i].descriptorType =
-                  i ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-              writes[i].pImageInfo = &images[i];
-            }
-            dfn().vkUpdateDescriptorSets(vk, 2, writes, 0, nullptr);
-            int32_t params[4] = {x0, y0, int32_t(width), int32_t(height)};
-            dfn().vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, depth_copy_pipeline);
-            dfn().vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, depth_copy_layout, 0,
-                                          1, &set, 0, nullptr);
-            dfn().vkCmdPushConstants(c, depth_copy_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                                     sizeof(params), params);
-            dfn().vkCmdDispatch(c, (width + 7) / 8, (height + 7) / 8, 1);
-          }
-          // Readers: the draws, CopyToSized below, and the next depth test.
-          VkMemoryBarrier after_compute = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                                           VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
-                                           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT |
-                                               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                                               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT};
-          dfn().vkCmdPipelineBarrier(
-              c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-              VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
-                  VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
-                  VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-              0, 1, &after_compute, 0, nullptr, 0, nullptr);
-        } else if (msaa == 0 && depth_scratch && depth_convert_pipeline &&
-                   packed_offset + texels * 4 <= kDepthScratchSize) {
-          VkBufferImageCopy regions[2] = {};
-          regions[0].imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
-          regions[0].imageOffset = {x0, y0, 0};
-          regions[0].imageExtent = {width, height, 1};
-          regions[1] = regions[0];
-          regions[1].bufferOffset = stencil_offset;
-          regions[1].imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
-          dfn().vkCmdCopyImageToBuffer(c, source->image, VK_IMAGE_LAYOUT_GENERAL, depth_scratch,
-                                       has_stencil ? 2 : 1, regions);
-          VkMemoryBarrier to_compute = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                                        VK_ACCESS_TRANSFER_WRITE_BIT,
-                                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
-          dfn().vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &to_compute, 0,
-                                     nullptr, 0, nullptr);
-          uint32_t count = uint32_t(texels);
-          uint32_t groups = (count + 63) / 64;
-          constexpr uint32_t kGroupsPerRow = 4096;
-          uint32_t params[5] = {count, kGroupsPerRow * 64, uint32_t(stencil_offset / 4),
-                                uint32_t(packed_offset / 4),
-                                (source->format == VK_FORMAT_D24_UNORM_S8_UINT ? 1u : 0u) |
-                                    (has_stencil ? 2u : 0u)};
-          dfn().vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, depth_convert_pipeline);
-          dfn().vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, depth_convert_layout,
-                                        0, 1, &depth_convert_set, 0, nullptr);
-          dfn().vkCmdPushConstants(c, depth_convert_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                                   sizeof(params), params);
-          dfn().vkCmdDispatch(c, std::min(groups, kGroupsPerRow),
-                              (groups + kGroupsPerRow - 1) / kGroupsPerRow, 1);
-          VkMemoryBarrier to_copy = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                                     VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
-          dfn().vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &to_copy, 0, nullptr,
-                                     0, nullptr);
-          VkBufferImageCopy out = regions[0];
-          out.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-          dfn().vkCmdCopyBufferToImage(c, depth_scratch, dest->image, VK_IMAGE_LAYOUT_GENERAL, 1,
-                                       &out);
-          // The words only for unorm depth: float24 would need its own
-          // encoding, and the game samples those buffers (shadow maps) as depth.
-          if (unorm_guest) {
-            ResolveDestination* words = textures.GetResolveDestination(
-                (dest_base & 0x1FFFFFFF) | TextureCache::kDepthWordsTag, dest_width, dest_height,
-                VK_FORMAT_R8G8B8A8_UNORM, uint32_t(xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA), c);
-            if (words) {
-              out.bufferOffset = packed_offset;
-              dfn().vkCmdCopyBufferToImage(c, depth_scratch, words->image,
-                                           VK_IMAGE_LAYOUT_GENERAL, 1, &out);
-              textures.CopyToSized(*words, c);
-            }
-          }
-        } else {
-          static bool logged = false;
-          if (!logged) {
-            logged = true;
-            REXLOG_WARN("[native] Depth resolve not done: {}x{}, {}x MSAA", width, height,
-                        1u << msaa);
+      bool skip_copy = false;
+      if (!scaled && !msaa && REXCVAR_GET(gh3_native_skip_unmodified_resolve) &&
+          dest->last_resolve_valid && dest->last_resolve_src_image == source->image &&
+          dest->last_resolve_src_gen == source->write_gen && dest->last_resolve_x0 == x0 &&
+          dest->last_resolve_y0 == y0 && dest->last_resolve_w == width &&
+          dest->last_resolve_h == height && dest->last_resolve_format == dest_format &&
+          dest->last_resolve_swizzle == host_swizzle && dest->last_resolve_is_depth == is_depth &&
+          (!is_depth || !textures.WantsDepthWords(dest_base & 0x1FFFFFFF))) {
+        skip_copy = true;
+        for (const auto& sized : dest->sized) {
+          if (!sized->filled) {
+            skip_copy = false;
+            break;
           }
         }
-      } else if (msaa) {
-        VkImageResolve resolve = {};
-        resolve.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        resolve.dstSubresource = resolve.srcSubresource;
-        resolve.srcOffset = {x0, y0, 0};
-        resolve.dstOffset = {x0, y0, 0};
-        resolve.extent = {width, height, 1};
-        vkCmdResolveImage(c, source->image, VK_IMAGE_LAYOUT_GENERAL, dest->image,
-                                VK_IMAGE_LAYOUT_GENERAL, 1, &resolve);
-      } else if (source->samples == VK_SAMPLE_COUNT_1_BIT && textures.StorageCapable(dest->format) &&
-                 ComputeColorCopy(c, source->view, dest->view, x0, y0, x0, y0, width, height)) {
-        // Done by compute (see copy_color.cs.glsl).
-      } else {
-        VkImageCopy region = {};
-        region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        region.dstSubresource = region.srcSubresource;
-        region.srcOffset = {x0, y0, 0};
-        region.dstOffset = {x0, y0, 0};
-        region.extent = {width, height, 1};
-        dfn().vkCmdCopyImage(c, source->image, VK_IMAGE_LAYOUT_GENERAL, dest->image,
-                             VK_IMAGE_LAYOUT_GENERAL, 1, &region);
       }
-      textures.CopyToSized(*dest, c);
+      if (skip_copy) {
+        ++d3_unmodified_resolves_skipped;
+      } else {
+        did_copy = true;
+        dest->last_resolve_valid = false;
+        if (scaled) {
+          // Samples drawn as pixels: the resolve averages each pixel's samples,
+          // a linear blit to half the size (or half the height for 2x).
+          if (is_depth) {
+            static bool logged = false;
+            if (!logged) {
+              logged = true;
+              REXLOG_WARN("[native] Depth resolve of a {}x{} multisampled surface not done", width,
+                          height);
+            }
+          } else {
+            if (tight_barriers) emit_to_transfer();
+            VkImageBlit blit = {};
+            blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            blit.dstSubresource = blit.srcSubresource;
+            blit.srcOffsets[0] = {host_rect[0], host_rect[1], 0};
+            blit.srcOffsets[1] = {host_rect[2], host_rect[1] + int32_t(height * surface.scale_y), 1};
+            blit.dstOffsets[0] = {x0, y0, 0};
+            blit.dstOffsets[1] = {x1, y0 + int32_t(height), 1};
+            vkCmdBlitImage(c, source->image, VK_IMAGE_LAYOUT_GENERAL, dest->image,
+                           VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_LINEAR);
+            textures.CopyToSized(*dest, c);
+          }
+        } else if (is_depth) {
+          const uint64_t texels = uint64_t(width) * height;
+          const VkDeviceSize stencil_offset = rex::align(VkDeviceSize(texels * 4), VkDeviceSize(256));
+          const VkDeviceSize packed_offset =
+              rex::align(stencil_offset + VkDeviceSize(texels), VkDeviceSize(256));
+          const bool has_stencil = HasStencil(source->format);
+          const bool unorm_guest = xenos::DepthRenderTargetFormat(source->key.format) ==
+                                   xenos::DepthRenderTargetFormat::kD24S8;
+          if (msaa == 0 && depth_copy_pipeline && source->sample_view &&
+              !textures.WantsDepthWords(dest_base & 0x1FFFFFFF)) {
+            // The usual case: the game samples the resolve only as depth.
+            VkMemoryBarrier to_compute = {
+                VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                    VK_ACCESS_SHADER_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+            dfn().vkCmdPipelineBarrier(
+                c,
+                VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                    VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &to_compute, 0, nullptr, 0, nullptr);
+            VkDescriptorSet set = AllocateSet(depth_copy_set_layout);
+            if (set) {
+              VkDescriptorImageInfo images[2] = {
+                  {VK_NULL_HANDLE, source->sample_view, VK_IMAGE_LAYOUT_GENERAL},
+                  {VK_NULL_HANDLE, dest->view, VK_IMAGE_LAYOUT_GENERAL}};
+              VkWriteDescriptorSet writes[2] = {};
+              for (uint32_t i = 0; i < 2; ++i) {
+                writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[i].dstSet = set;
+                writes[i].dstBinding = i;
+                writes[i].descriptorCount = 1;
+                writes[i].descriptorType =
+                    i ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+                writes[i].pImageInfo = &images[i];
+              }
+              dfn().vkUpdateDescriptorSets(vk, 2, writes, 0, nullptr);
+              int32_t params[4] = {x0, y0, int32_t(width), int32_t(height)};
+              dfn().vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, depth_copy_pipeline);
+              dfn().vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, depth_copy_layout, 0,
+                                            1, &set, 0, nullptr);
+              dfn().vkCmdPushConstants(c, depth_copy_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                       sizeof(params), params);
+              dfn().vkCmdDispatch(c, (width + 7) / 8, (height + 7) / 8, 1);
+            }
+            if (!tight_barriers) {
+              // Readers: the draws, CopyToSized below, and the next depth test.
+              VkMemoryBarrier after_compute = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                               VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
+                                               VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+                                                   VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                                   VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT};
+              dfn().vkCmdPipelineBarrier(
+                  c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                  VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                      VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                      VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                  0, 1, &after_compute, 0, nullptr, 0, nullptr);
+            }
+            dest->last_resolve_valid = true;
+            dest->last_resolve_is_depth = true;
+            dest->last_resolve_src_image = source->image;
+            dest->last_resolve_src_gen = source->write_gen;
+            dest->last_resolve_x0 = x0;
+            dest->last_resolve_y0 = y0;
+            dest->last_resolve_w = width;
+            dest->last_resolve_h = height;
+            dest->last_resolve_format = dest_format;
+            dest->last_resolve_swizzle = host_swizzle;
+          } else if (msaa == 0 && depth_scratch && depth_convert_pipeline &&
+                     packed_offset + texels * 4 <= kDepthScratchSize) {
+            if (tight_barriers) emit_to_transfer();
+            VkBufferImageCopy regions[2] = {};
+            regions[0].imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+            regions[0].imageOffset = {x0, y0, 0};
+            regions[0].imageExtent = {width, height, 1};
+            regions[1] = regions[0];
+            regions[1].bufferOffset = stencil_offset;
+            regions[1].imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+            dfn().vkCmdCopyImageToBuffer(c, source->image, VK_IMAGE_LAYOUT_GENERAL, depth_scratch,
+                                         has_stencil ? 2 : 1, regions);
+            VkMemoryBarrier to_compute = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                          VK_ACCESS_TRANSFER_WRITE_BIT,
+                                          VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+            dfn().vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &to_compute, 0,
+                                       nullptr, 0, nullptr);
+            uint32_t count = uint32_t(texels);
+            uint32_t groups = (count + 63) / 64;
+            constexpr uint32_t kGroupsPerRow = 4096;
+            uint32_t params[5] = {count, kGroupsPerRow * 64, uint32_t(stencil_offset / 4),
+                                  uint32_t(packed_offset / 4),
+                                  (source->format == VK_FORMAT_D24_UNORM_S8_UINT ? 1u : 0u) |
+                                      (has_stencil ? 2u : 0u)};
+            dfn().vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, depth_convert_pipeline);
+            dfn().vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, depth_convert_layout,
+                                          0, 1, &depth_convert_set, 0, nullptr);
+            dfn().vkCmdPushConstants(c, depth_convert_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                     sizeof(params), params);
+            dfn().vkCmdDispatch(c, std::min(groups, kGroupsPerRow),
+                                (groups + kGroupsPerRow - 1) / kGroupsPerRow, 1);
+            VkMemoryBarrier to_copy = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                       VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
+            dfn().vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                       VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &to_copy, 0, nullptr,
+                                       0, nullptr);
+            VkBufferImageCopy out = regions[0];
+            out.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            dfn().vkCmdCopyBufferToImage(c, depth_scratch, dest->image, VK_IMAGE_LAYOUT_GENERAL, 1,
+                                         &out);
+            // The words only for unorm depth: float24 would need its own
+            // encoding, and the game samples those buffers (shadow maps) as depth.
+            if (unorm_guest) {
+              ResolveDestination* words = textures.GetResolveDestination(
+                  (dest_base & 0x1FFFFFFF) | TextureCache::kDepthWordsTag, dest_width, dest_height,
+                  VK_FORMAT_R8G8B8A8_UNORM, uint32_t(xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA), c);
+              if (words) {
+                out.bufferOffset = packed_offset;
+                dfn().vkCmdCopyBufferToImage(c, depth_scratch, words->image,
+                                             VK_IMAGE_LAYOUT_GENERAL, 1, &out);
+                textures.CopyToSized(*words, c);
+              }
+            }
+          } else {
+            static bool logged = false;
+            if (!logged) {
+              logged = true;
+              REXLOG_WARN("[native] Depth resolve not done: {}x{}, {}x MSAA", width, height,
+                          1u << msaa);
+            }
+          }
+        } else if (msaa) {
+          if (tight_barriers) emit_to_transfer();
+          VkImageResolve resolve = {};
+          resolve.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+          resolve.dstSubresource = resolve.srcSubresource;
+          resolve.srcOffset = {x0, y0, 0};
+          resolve.dstOffset = {x0, y0, 0};
+          resolve.extent = {width, height, 1};
+          vkCmdResolveImage(c, source->image, VK_IMAGE_LAYOUT_GENERAL, dest->image,
+                            VK_IMAGE_LAYOUT_GENERAL, 1, &resolve);
+        } else if (source->samples == VK_SAMPLE_COUNT_1_BIT && textures.StorageCapable(dest->format) &&
+                   ComputeColorCopy(c, source->view, dest->view, x0, y0, x0, y0, width, height,
+                                    !tight_barriers)) {
+          // Done by compute (see copy_color.cs.glsl).
+          dest->last_resolve_valid = true;
+          dest->last_resolve_is_depth = false;
+          dest->last_resolve_src_image = source->image;
+          dest->last_resolve_src_gen = source->write_gen;
+          dest->last_resolve_x0 = x0;
+          dest->last_resolve_y0 = y0;
+          dest->last_resolve_w = width;
+          dest->last_resolve_h = height;
+          dest->last_resolve_format = dest_format;
+          dest->last_resolve_swizzle = host_swizzle;
+        } else {
+          if (tight_barriers) emit_to_transfer();
+          VkImageCopy region = {};
+          region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+          region.dstSubresource = region.srcSubresource;
+          region.srcOffset = {x0, y0, 0};
+          region.dstOffset = {x0, y0, 0};
+          region.extent = {width, height, 1};
+          dfn().vkCmdCopyImage(c, source->image, VK_IMAGE_LAYOUT_GENERAL, dest->image,
+                               VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+          dest->last_resolve_valid = true;
+          dest->last_resolve_is_depth = false;
+          dest->last_resolve_src_image = source->image;
+          dest->last_resolve_src_gen = source->write_gen;
+          dest->last_resolve_x0 = x0;
+          dest->last_resolve_y0 = y0;
+          dest->last_resolve_w = width;
+          dest->last_resolve_h = height;
+          dest->last_resolve_format = dest_format;
+          dest->last_resolve_swizzle = host_swizzle;
+        }
+        textures.CopyToSized(*dest, c);
+      }
     }
   }
 
@@ -5902,12 +6020,15 @@ void Renderer::Impl::Resolve() {
     // After a copy the clear must wait for it (it reads what the clear
     // overwrites). Without one, the clear only follows earlier rendering,
     // which the pending resolve barrier or pass order already covers.
-    if (copy) {
+    if (did_copy) {
       VkMemoryBarrier to_clear = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                                  VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                                  VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                                      VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                                   VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                                       VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT};
-      dfn().vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT,
+      dfn().vkCmdPipelineBarrier(c,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT |
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
                                      VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
                                  0, 1, &to_clear, 0, nullptr, 0, nullptr);
@@ -6035,6 +6156,8 @@ void Renderer::Impl::Resolve() {
       rect.layerCount = 1;
       if (rect.rect.extent.width && rect.rect.extent.height) {
         dfn().vkCmdClearAttachments(c, count, attachments, 1, &rect);
+        if (depth_target) ++depth_target->write_gen;
+        if (color_target) ++color_target->write_gen;
       }
       EndPass();
     }
@@ -6043,7 +6166,14 @@ void Renderer::Impl::Resolve() {
   // The barrier that makes the copies and clears visible is recorded before
   // the next rendering or present, so a run of resolves shares one (each
   // barrier is a full wait for idle on this GPU).
-  resolve_barrier_pending = true;
+  if (did_copy || clear_depth || clear_color) {
+    resolve_barrier_pending = true;
+  }
+  if (frame >= d3_last_log_frame + 300) {
+    d3_last_log_frame = frame;
+    REXLOG_INFO("[native] D3 EDRAM: direct_alias_clears={} unmodified_resolves_skipped={}",
+                d3_direct_alias_clears, d3_unmodified_resolves_skipped);
+  }
 }
 
 void Renderer::Impl::FlushResolveBarrier() {
@@ -6053,7 +6183,8 @@ void Renderer::Impl::FlushResolveBarrier() {
   resolve_barrier_pending = false;
   VkMemoryBarrier after = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
                            VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                               VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
                                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
@@ -6061,6 +6192,7 @@ void Renderer::Impl::FlushResolveBarrier() {
                                VK_ACCESS_TRANSFER_READ_BIT};
   dfn().vkCmdPipelineBarrier(cmd(),
                              VK_PIPELINE_STAGE_TRANSFER_BIT |
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
                                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
                                  VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
                              VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
