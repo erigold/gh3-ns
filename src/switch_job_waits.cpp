@@ -12,14 +12,18 @@ REXCVAR_DEFINE_UINT32(gh3_recovery_vblank_step, 0, "GH3",
                       "Sobrescreve game_lock_framerate (1 -> N, 0 = original) em sub_822BF0F8");
 REXCVAR_DEFINE_BOOL(gh3_recovery_defer_idle_pump, false, "GH3",
                     "Executa sub_822CA1B8 depois de vblank_gate (antes da espera de generation)");
+REXCVAR_DEFINE_BOOL(gh3_recovery_render_gen_wait, true, "GH3",
+                    "Substitui o spin em loc_822BF1A8 (sub_822BF0F8) por svcWaitForAddress (D2)");
 
 namespace gh3::jobs {
 namespace {
 
 alignas(std::atomic_ref<uint32_t>::required_alignment) uint32_t completion_epoch = 0;
 alignas(std::atomic_ref<uint32_t>::required_alignment) uint32_t queue_epoch = 0;
+alignas(std::atomic_ref<uint32_t>::required_alignment) uint32_t render_gen_epoch = 0;
 std::atomic<bool> completion_waiting{false};
 std::atomic<unsigned> queue_sleepers{0};
+std::atomic<unsigned> render_gen_sleepers{0};
 
 }  // namespace
 
@@ -61,6 +65,27 @@ void WaitForQueue(uint32_t ticket) {
 void NotifyQueue() {
   std::atomic_ref(queue_epoch).fetch_add(1);
   if (queue_sleepers.load()) svcSignalToAddress(&queue_epoch, SignalType_Signal, 0, -1);
+}
+
+uint32_t RenderGenTicket() {
+  return std::atomic_ref(render_gen_epoch).load(std::memory_order_seq_cst);
+}
+
+void WaitForRenderGen(uint32_t ticket) {
+  if (!REXCVAR_GET(gh3_recovery_render_gen_wait)) return;
+  render_gen_sleepers.fetch_add(1, std::memory_order_seq_cst);
+  if (std::atomic_ref(render_gen_epoch).load(std::memory_order_seq_cst) == ticket) {
+    svcWaitForAddress(&render_gen_epoch, ArbitrationType_WaitIfEqual,
+                      static_cast<int32_t>(ticket), 5'000'000);
+  }
+  render_gen_sleepers.fetch_sub(1, std::memory_order_release);
+}
+
+void NotifyRenderGen() {
+  std::atomic_ref(render_gen_epoch).fetch_add(1, std::memory_order_seq_cst);
+  if (render_gen_sleepers.load(std::memory_order_seq_cst) != 0) {
+    svcSignalToAddress(&render_gen_epoch, SignalType_Signal, 0, -1);
+  }
 }
 
 }  // namespace gh3::jobs

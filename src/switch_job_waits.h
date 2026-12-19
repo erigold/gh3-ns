@@ -45,6 +45,14 @@ inline void Release(uint8_t* address, uint8_t value) {
   std::atomic_ref(*address).store(value, std::memory_order_release);
 }
 
+inline uint32_t AcquireU32BE(uint32_t* address) {
+  return __builtin_bswap32(std::atomic_ref(*address).load(std::memory_order_acquire));
+}
+
+inline void ReleaseU32BE(uint32_t* address, uint32_t value) {
+  std::atomic_ref(*address).store(__builtin_bswap32(value), std::memory_order_release);
+}
+
 uint32_t CompletionTicket();
 void WaitForCompletion(uint32_t ticket);
 void NotifyCompletion();
@@ -54,5 +62,8 @@ bool DeferIdlePumpEnabled();
 uint32_t QueueTicket();
 void WaitForQueue(uint32_t ticket);
 void NotifyQueue();
+uint32_t RenderGenTicket();
+void WaitForRenderGen(uint32_t ticket);
+void NotifyRenderGen();
 
 }  // namespace gh3::jobs
