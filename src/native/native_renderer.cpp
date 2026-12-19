@@ -4470,14 +4470,18 @@ bool Renderer::Impl::BuildDrawSetup(uint32_t initiator_value) {
   bool direct_alias_clear = false;
   if (REXCVAR_GET(gh3_native_edram_direct_alias_clear) && !msaa_as_samples && !multisample &&
       guest_msaa >= 1 && guest_type == xenos::PrimitiveType::kRectangleList &&
-      user_clip_planes == 0 && !r.Get<reg::RB_COLORCONTROL>().alpha_test_enable &&
-      (!ps || (!ps->writes_depth() && !ps->kills_pixels()))) {
+      user_clip_planes == 0 && (!ps || (!r.Get<reg::RB_COLORCONTROL>().alpha_test_enable &&
+                                        !ps->writes_depth() && !ps->kills_pixels()))) {
+    const auto depth_info_chk = r.Get<reg::RB_DEPTH_INFO>();
+    const bool depth_has_stencil =
+        HasStencil(DepthFormatFor(uint32_t(depth_info_chk.depth_format)));
     bool depth_ok = !depth_used ||
                     (depth_control.z_enable && depth_control.z_write_enable &&
                      depth_control.zfunc == xenos::CompareFunction::kAlways &&
-                     (!depth_control.stencil_enable ||
+                     (!depth_control.stencil_enable || !depth_has_stencil ||
                       (depth_control.stencilfunc == xenos::CompareFunction::kAlways &&
-                       depth_control.stencilzpass == xenos::StencilOp::kReplace)));
+                       (depth_control.stencilzpass == xenos::StencilOp::kReplace ||
+                        depth_control.stencilzpass == xenos::StencilOp::kKeep))));
     bool color_ok = true;
     for (uint32_t i = 0; i < 4; ++i) {
       const uint32_t mask = (color_mask >> (4 * i)) & 0xF;
