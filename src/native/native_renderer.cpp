@@ -105,6 +105,8 @@ REXCVAR_DEFINE_BOOL(gh3_native_gpu_profile, false, "GH3",
 REXCVAR_DEFINE_BOOL(gh3_native_record_thread, false, "GH3",
                     "Make the Vulkan calls of draws on a second thread, so the command ring "
                     "thread prepares the next draw meanwhile");
+REXCVAR_DEFINE_BOOL(gh3_d6_drain_wait, true, "GH3",
+                    "D6: event-driven DrainRecorder and RecordThread without prio-0x2C yield spin");
 REXCVAR_DEFINE_BOOL(gh3_native_msaa, false, "GH3",
                     "Render with the multisampling the game asks for; off (default) draws every "
                     "target with one sample, which costs the GPU much less memory bandwidth. With "
@@ -1279,6 +1281,10 @@ struct Renderer::Impl {
   std::atomic<uint32_t> record_tail{0};
   std::atomic<bool> record_stop{false};
   std::atomic<bool> record_sleeping{false};
+#if defined(__SWITCH__)
+  alignas(std::atomic_ref<uint32_t>::required_alignment) uint32_t record_drain_epoch = 0;
+  std::atomic<uint32_t> record_drain_waiters{0};
+#endif
   std::mutex record_mutex;
   std::condition_variable record_cv;
   std::thread record_thread;
@@ -1296,22 +1302,43 @@ struct Renderer::Impl {
     svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2C);
     // Off the ring thread's core.
     svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 0x3);
+    const bool d6_wait = REXCVAR_GET(gh3_d6_drain_wait);
 #endif
     uint32_t idle = 0;
     while (true) {
       uint32_t tail = record_tail.load(std::memory_order_relaxed);
       if (tail != record_head.load(std::memory_order_acquire)) {
         ExecuteDrawCommand(record_queue[tail % kRecordQueueSize]);
+#if defined(__SWITCH__)
+        if (d6_wait) {
+          record_tail.store(tail + 1, std::memory_order_seq_cst);
+          if (tail + 1 == record_head.load(std::memory_order_seq_cst) &&
+              record_drain_waiters.load(std::memory_order_seq_cst) != 0) {
+            std::atomic_ref(record_drain_epoch).fetch_add(1, std::memory_order_seq_cst);
+            svcSignalToAddress(&record_drain_epoch, SignalType_Signal, 0, -1);
+          }
+        } else {
+          record_tail.store(tail + 1, std::memory_order_release);
+        }
+#else
         record_tail.store(tail + 1, std::memory_order_release);
+#endif
         idle = 0;
         continue;
       }
       if (record_stop.load(std::memory_order_acquire)) return;
       // Briefly: spinning longer took cores from the game's own threads.
+#if defined(__SWITCH__)
+      if (!d6_wait && ++idle < 16) {
+        std::this_thread::yield();
+        continue;
+      }
+#else
       if (++idle < 16) {
         std::this_thread::yield();
         continue;
       }
+#endif
       std::unique_lock<std::mutex> lock(record_mutex);
       record_sleeping.store(true, std::memory_order_seq_cst);
       if (record_head.load(std::memory_order_seq_cst) == tail &&
@@ -1356,6 +1383,30 @@ struct Renderer::Impl {
     uint32_t head = record_head.load(std::memory_order_relaxed);
     if (record_tail.load(std::memory_order_acquire) == head) return;
     uint64_t start = NowNs();
+#if defined(__SWITCH__)
+    if (REXCVAR_GET(gh3_d6_drain_wait)) {
+      WakeRecorder();
+      uint32_t spins = 0;
+      while (record_tail.load(std::memory_order_acquire) != head) {
+        if (spins < 32) {
+          ++spins;
+          __asm__ volatile("yield" ::: "memory");
+          continue;
+        }
+        const uint32_t ticket =
+            std::atomic_ref(record_drain_epoch).load(std::memory_order_seq_cst);
+        record_drain_waiters.fetch_add(1, std::memory_order_seq_cst);
+        if (record_tail.load(std::memory_order_seq_cst) != head) {
+          WakeRecorder();
+          svcWaitForAddress(&record_drain_epoch, ArbitrationType_WaitIfEqual,
+                            static_cast<int32_t>(ticket), 2'000'000);
+        }
+        record_drain_waiters.fetch_sub(1, std::memory_order_release);
+      }
+      frame_drain_wait_ns += NowNs() - start;
+      return;
+    }
+#endif
     uint32_t spins = 0;
     while (record_tail.load(std::memory_order_acquire) != head) {
       WakeRecorder();

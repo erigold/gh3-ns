@@ -71,6 +71,10 @@ REXCVAR_DECLARE(int32_t, switch_cp_core);
 REXCVAR_DEFINE_BOOL(gh3_pace_before_present, false, "GH3",
                     "Hold a frame for the frame rate cap before presenting it rather than "
                     "after, so frames go on screen evenly spaced");
+REXCVAR_DEFINE_BOOL(gh3_d6_pace_wait, true, "GH3",
+                    "D6: event-driven PaceFrame via svcWaitForAddress instead of 250 us polling");
+REXCVAR_DEFINE_BOOL(gh3_d6_wait_reg_mem_sleep, true, "GH3",
+                    "D6: avoid 64x prio-0x2C sched_yield spin in WAIT_REG_MEM");
 REXCVAR_DEFINE_UINT32(gh3_min_frame_vblanks, 1, "GH3",
                       "Native renderer: minimum 60 Hz vblanks between frames (1 = the game's "
                       "own pacing, 2 = an even 30 fps)");
@@ -293,6 +297,10 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
         std::lock_guard<std::mutex> lock(ring_mutex_);
       }
       ring_cv_.notify_all();
+#if defined(__SWITCH__)
+      std::atomic_ref(vblank_epoch_).fetch_add(1, std::memory_order_seq_cst);
+      svcSignalToAddress(&vblank_epoch_, SignalType_Signal, 0, -1);
+#endif
       if (ring_thread_) {
         ring_thread_->Wait(0, 0, 0, nullptr);
         ring_thread_.reset();
@@ -527,6 +535,12 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
       }
       while (now >= next) {
         vblanks_.fetch_add(1, std::memory_order_release);
+#if defined(__SWITCH__)
+        std::atomic_ref(vblank_epoch_).fetch_add(1, std::memory_order_seq_cst);
+        if (vblank_waiters_.load(std::memory_order_seq_cst) != 0) {
+          svcSignalToAddress(&vblank_epoch_, SignalType_Signal, 0, -1);
+        }
+#endif
         counter_.fetch_add(1, std::memory_order_relaxed);
         Interrupt(0, 2);
         next += interval;
@@ -876,6 +890,11 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
           waited = true;
           // The game usually releases what the ring waits for within tens of
           // microseconds; yielding first avoids oversleeping each wait.
+#if defined(__SWITCH__)
+          if (REXCVAR_GET(gh3_d6_wait_reg_mem_sleep)) {
+            rex::thread::Sleep(std::chrono::microseconds(attempt < 4 ? 100 : 250));
+          } else
+#endif
           if (attempt < 64) {
             std::this_thread::yield();
           } else {
@@ -1263,6 +1282,22 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
       }
       const auto hold_start = Clock::now();
       const auto limit = hold_start + std::chrono::milliseconds(100);
+#if defined(__SWITCH__)
+      if (REXCVAR_GET(gh3_d6_pace_wait)) {
+        while (vblanks_.load(std::memory_order_acquire) < target &&
+               running_.load(std::memory_order_acquire) && Clock::now() < limit) {
+          const uint32_t ticket =
+              std::atomic_ref(vblank_epoch_).load(std::memory_order_seq_cst);
+          vblank_waiters_.fetch_add(1, std::memory_order_seq_cst);
+          if (vblanks_.load(std::memory_order_seq_cst) < target &&
+              running_.load(std::memory_order_seq_cst)) {
+            svcWaitForAddress(&vblank_epoch_, ArbitrationType_WaitIfEqual,
+                              static_cast<int32_t>(ticket), 20'000'000);
+          }
+          vblank_waiters_.fetch_sub(1, std::memory_order_release);
+        }
+      } else
+#endif
       while (vblanks_.load(std::memory_order_acquire) < target &&
              running_.load(std::memory_order_acquire) && Clock::now() < limit) {
         rex::thread::Sleep(std::chrono::microseconds(250));
@@ -1493,6 +1528,10 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
   // Vblanks delivered, and the vblank of the last swap-complete interrupt.
   std::atomic<uint64_t> vblanks_{0};
   uint64_t last_swap_vblank_ = 0;
+#if defined(__SWITCH__)
+  alignas(std::atomic_ref<uint32_t>::required_alignment) uint32_t vblank_epoch_ = 0;
+  std::atomic<uint32_t> vblank_waiters_{0};
+#endif
   uint32_t frame_mode_poll_ = 0;
   uint32_t frame_vblanks_ = 0;
   Clock::time_point frame_start_{};
