@@ -22,6 +22,8 @@ if(GH3_RUNTIME_OPEN_ONLY)
         src/main.cpp
         src/custom_songs.cpp
         src/switch_audio_probe.cpp
+        src/switch_dsp_reverb.cpp
+        src/switch_skinning_neon.cpp
         src/switch_pcm_credits.cpp
         src/native/gh3_native_system.cpp
         src/native/native_renderer.cpp

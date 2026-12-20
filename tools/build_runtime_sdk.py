@@ -51,11 +51,13 @@ NVK_DRIVER_LIBS = [
     "libnak_rs.a",
 ]
 
-# Open-source hook symbols permitted in libgh3_runtime_open.a (guest_waits.h).
+# Open-source hook symbols permitted in libgh3_runtime_open.a (guest_waits.h + NEON kernels).
 ALLOWED_GUEST_HOOK_SYMBOLS = {
     "sub_82172718",
     "sub_82172758",
     "sub_824CE958",
+    "sub_8272C7C0",
+    "sub_823CC530",
 }
 
 FORBIDDEN_ARCHIVE_PATTERNS = [
@@ -75,7 +77,7 @@ LINK_WRAP_FLAGS = [
     "-Wl,--wrap=svcSleepThread",
 ]
 
-JOB_WAIT_UNITS = [36, 53, 59, 67, 72, 75, 100, 116, 117, 125]
+JOB_WAIT_UNITS = [36, 53, 59, 67, 72, 75, 80, 100, 116, 117, 125]
 
 
 def sha256_file(path: Path) -> str:
@@ -246,7 +248,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(GH3_RUNTIME_SDK "" CACHE PATH "Extracted GH3 Runtime SDK bundle directory")
 set(GH3_GENERATED_DIR "" CACHE PATH "User-generated default.xex C++ directory")
-set(GH3_SWITCH_JOB_WAITS ON CACHE BOOL "Apply Switch job waits to 10 guest units")
+set(GH3_SWITCH_JOB_WAITS ON CACHE BOOL "Apply Switch job waits to 11 guest units")
 set(GH3_LTO_JOBS 6 CACHE STRING "GCC LTO link/compile parallelism")
 set(GH3_NRO_NAME "Guitar Hero III: Legends of Rock" CACHE STRING "NACP title")
 set(GH3_NRO_AUTHOR "Guillerme Manhaes" CACHE STRING "NACP author")
@@ -269,7 +271,7 @@ if(GH3_SWITCH_JOB_WAITS)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     set(_jw_out "${CMAKE_CURRENT_BINARY_DIR}/guest-job-waits")
     set(_jw_script "${GH3_RUNTIME_SDK}/tools/prepare_switch_job_waits.py")
-    foreach(_unit IN ITEMS 36 53 59 67 72 75 100 116 117 125)
+    foreach(_unit IN ITEMS 36 53 59 67 72 75 80 100 116 117 125)
         set(_src "${GH3_GENERATED_DIR}/gh3_recomp.${_unit}.cpp")
         list(REMOVE_ITEM GENERATED_SOURCES "${_src}")
         list(APPEND _jw_inputs "${_src}")
