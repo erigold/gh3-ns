@@ -14,6 +14,8 @@ REXCVAR_DEFINE_BOOL(gh3_recovery_defer_idle_pump, false, "GH3",
                     "Executa sub_822CA1B8 depois de vblank_gate (antes da espera de generation)");
 REXCVAR_DEFINE_BOOL(gh3_recovery_render_gen_wait, true, "GH3",
                     "Substitui o spin em loc_822BF1A8 (sub_822BF0F8) por svcWaitForAddress (D2)");
+REXCVAR_DEFINE_BOOL(gh3_d6_vblank_signed_clamp, true, "GH3",
+                    "D6: fix unsigned underflow (tgt - cur > 2) in sub_822BF0F8 when late");
 
 namespace gh3::jobs {
 namespace {
@@ -87,5 +89,7 @@ void NotifyRenderGen() {
     svcSignalToAddress(&render_gen_epoch, SignalType_Signal, 0, -1);
   }
 }
+
+bool VblankSignedClampEnabled() { return REXCVAR_GET(gh3_d6_vblank_signed_clamp); }
 
 }  // namespace gh3::jobs

@@ -75,6 +75,8 @@ REXCVAR_DEFINE_BOOL(gh3_d6_pace_wait, true, "GH3",
                     "D6: event-driven PaceFrame via svcWaitForAddress instead of 250 us polling");
 REXCVAR_DEFINE_BOOL(gh3_d6_wait_reg_mem_sleep, true, "GH3",
                     "D6: avoid 64x prio-0x2C sched_yield spin in WAIT_REG_MEM");
+REXCVAR_DEFINE_INT32(gh3_d6_ring_core, 2, "GH3",
+                     "D6: default CPU core for GPU ring native when switch_cp_core < 0 (-1 = unpinned)");
 REXCVAR_DEFINE_UINT32(gh3_min_frame_vblanks, 1, "GH3",
                       "Native renderer: minimum 60 Hz vblanks between frames (1 = the game's "
                       "own pacing, 2 = an even 30 fps)");
@@ -554,7 +556,8 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
     // The same core the emulated path's command processor is pinned to: on a
     // core of its own it is not migrated around the game's threads.
     {
-      const int32_t core = REXCVAR_GET(switch_cp_core);
+      int32_t core = REXCVAR_GET(switch_cp_core);
+      if (core < 0) core = REXCVAR_GET(gh3_d6_ring_core);
       if (core >= 0 && core <= 2) {
         const Result result = svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, 1u << core);
         REXLOG_INFO("[native] Ring thread on core {}: result {:08X}", core, uint32_t(result));

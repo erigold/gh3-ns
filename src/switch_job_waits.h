@@ -65,5 +65,6 @@ void NotifyQueue();
 uint32_t RenderGenTicket();
 void WaitForRenderGen(uint32_t ticket);
 void NotifyRenderGen();
+bool VblankSignedClampEnabled();
 
 }  // namespace gh3::jobs
