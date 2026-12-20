@@ -336,6 +336,67 @@ void ConvertBlock(Conversion conversion, xenos::Endian endian, uint8_t* out, con
   }
 }
 
+// Tight upper bound on guest memory bytes actually read by RunUntile for a
+// tiled 2D/cube texture. GetTiledAddressUpperBound2D rounds the last 32x32
+// macro-tile up to its full 8-16 KB span, which extends 1-3 4 KB pages past
+// packed mip tails and small tiled textures into unrelated adjacent memory.
+void ComputeExactTiledExtents(const texture_util::TextureGuestLayout& layout, uint32_t width,
+                              uint32_t height, uint32_t layers, uint32_t mip_max_level,
+                              xenos::TextureFormat format, bool has_base, bool has_mips,
+                              uint32_t& base_size_out, uint32_t& mip_size_out) {
+  const FormatInfo* fi = FormatInfo::Get(format);
+  const uint32_t block_width = fi->block_width;
+  const uint32_t block_height = fi->block_height;
+  const uint32_t guest_bytes_per_block = fi->bytes_per_block();
+  const uint32_t bpb_log2 = rex::log2_floor(guest_bytes_per_block);
+  const uint32_t level_count = std::min<uint32_t>(mip_max_level + 1, xenos::kTextureMaxMips);
+  uint32_t exact_base = 0;
+  uint32_t exact_mip = 0;
+  for (uint32_t lv = 0; lv < level_count; ++lv) {
+    if (lv == 0 && !has_base) continue;
+    if (lv > 0 && !has_mips) continue;
+    const bool is_packed = layout.packed_level != UINT32_MAX && lv >= layout.packed_level;
+    const uint32_t stored = lv == 0 ? 0 : (is_packed ? layout.packed_level : lv);
+    const texture_util::TextureGuestLayout::Level& gl =
+        lv == 0 ? layout.base : layout.mips[stored];
+    const uint32_t lw = std::max(width >> lv, 1u);
+    const uint32_t lh = std::max(height >> lv, 1u);
+    const uint32_t blocks_x = (lw + block_width - 1) / block_width;
+    const uint32_t blocks_y = (lh + block_height - 1) / block_height;
+    uint32_t lv_end = gl.level_data_extent_bytes;
+    // For 1- and 2-byte texels non-packed tiles interleave across 128x128 / 64x64
+    // blocks; keep the conservative bound there and tighten packed tails and all
+    // >= 4-byte-per-block formats (RGBA8, DXT1, DXT5, DXN) with partial 32x32 tiles.
+    if (is_packed || (bpb_log2 >= 2 && ((blocks_x & 31u) || (blocks_y & 31u)))) {
+      const uint32_t p_blks = gl.row_pitch_bytes >> bpb_log2;
+      uint32_t ox = 0, oy = 0, oz = 0;
+      if (is_packed) {
+        texture_util::GetPackedMipOffset(width, height, 1, format, lv, ox, oy, oz);
+      }
+      const uint32_t y_start = is_packed ? 0 : ((blocks_y - 1) & ~31u);
+      const uint32_t x_start = is_packed ? 0 : ((blocks_x - 1) & ~31u);
+      uint32_t slice_max = 0;
+      for (uint32_t by = y_start; by < blocks_y; ++by) {
+        for (uint32_t bx = x_start; bx < blocks_x; ++bx) {
+          const uint32_t off = uint32_t(texture_util::GetTiledOffset2D(
+              int32_t(bx + ox), int32_t(by + oy), p_blks, bpb_log2));
+          slice_max = std::max(slice_max, off + guest_bytes_per_block);
+        }
+      }
+      // Align up to 4 bytes to cover SwapXor(endian) byte-swap reads on <4B texels.
+      lv_end = std::min(lv_end, gl.array_slice_stride_bytes * (layers - 1) +
+                                    rex::align(slice_max, 4u));
+    }
+    if (lv == 0) {
+      exact_base = std::max(exact_base, lv_end);
+    } else {
+      exact_mip = std::max(exact_mip, layout.mip_offsets_bytes[stored] + lv_end);
+    }
+  }
+  base_size_out = has_base ? std::min(exact_base, layout.base.level_data_extent_bytes) : 0;
+  mip_size_out = has_mips ? std::min(exact_mip, layout.mips_total_extent_bytes) : 0;
+}
+
 }  // namespace
 
 // Host layout of one level: every layer tightly packed, rows in whole blocks.
@@ -538,6 +599,9 @@ struct TextureCache::Impl {
   struct Checked {
     uint64_t frame = UINT64_MAX;
     uint64_t texture_hash = 0;
+    uint32_t exact_base_size = 0;
+    uint32_t exact_mip_size = 0;
+    bool extents_ready = false;
     ChangeDetector base;
     ChangeDetector mips;
   };
@@ -958,7 +1022,11 @@ void TextureCache::Shutdown() {
     std::vector<VkImageView> views;
     if (dest->view) views.push_back(dest->view);
     for (auto& [k, v] : dest->texture_views) views.push_back(v);
-    im.DestroyNow(dest->image, dest->memory, views);
+    if (dest->borrowed_direct) {
+      im.DestroyNow(VK_NULL_HANDLE, VK_NULL_HANDLE, views);
+    } else {
+      im.DestroyNow(dest->image, dest->memory, views);
+    }
     for (auto& sized : dest->sized) {
       std::vector<VkImageView> sized_views;
       for (auto& [k, v] : sized->views) sized_views.push_back(v);
@@ -1038,6 +1106,8 @@ VkImageView TextureCache::GetResolveDestinationView2D(uint32_t address, uint32_t
     return VK_NULL_HANDLE;
   }
   ResolveDestination& dest = *it->second;
+  dest.ever_read = true;
+  dest.consecutive_unread_resolves = 0;
   *width_out = dest.width;
   *height_out = dest.height;
   uint32_t swizzle = GuestToHostSwizzle(guest_swizzle, dest.host_swizzle);
@@ -1061,6 +1131,32 @@ VkImageView TextureCache::GetResolveDestinationView2D(uint32_t address, uint32_t
     return VK_NULL_HANDLE;
   }
   dest.texture_views.emplace(key, result);
+  return result;
+}
+
+uint32_t TextureCache::ComposeSwizzle(uint32_t guest_swizzle, uint32_t host_swizzle) {
+  return GuestToHostSwizzle(guest_swizzle, host_swizzle);
+}
+
+VkImageView TextureCache::CreateSwizzledColorView2D(VkImage image, VkFormat format,
+                                                    uint32_t guest_swizzle,
+                                                    uint32_t host_swizzle) const {
+  const Impl& im = *impl_;
+  uint32_t swizzle = GuestToHostSwizzle(guest_swizzle, host_swizzle);
+  VkImageViewCreateInfo view = {};
+  view.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+  view.image = image;
+  view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+  view.format = format;
+  view.components = {ComponentSwizzle(swizzle, 0), ComponentSwizzle(swizzle, 1),
+                     ComponentSwizzle(swizzle, 2), ComponentSwizzle(swizzle, 3)};
+  view.subresourceRange =
+      rex::ui::vulkan::util::InitializeSubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT);
+  VkImageView result = VK_NULL_HANDLE;
+  if (im.device->functions().vkCreateImageView(im.device->device(), &view, nullptr, &result) !=
+      VK_SUCCESS) {
+    return VK_NULL_HANDLE;
+  }
   return result;
 }
 
@@ -1141,10 +1237,13 @@ void TextureCache::CopyToSized(ResolveDestination& dest, VkCommandBuffer command
   }
   const auto& dfn = impl_->device->functions();
   VkMemoryBarrier between = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
-  dfn.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &between, 0, nullptr, 0,
-                           nullptr);
+                             VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                             VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT |
+                                 VK_ACCESS_SHADER_WRITE_BIT};
+  dfn.vkCmdPipelineBarrier(commands,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           0, 1, &between, 0, nullptr, 0, nullptr);
   const VkImageAspectFlags aspect =
       dest.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
   for (auto& sized : dest.sized) {
@@ -1185,7 +1284,11 @@ ResolveDestination* TextureCache::BindBorrowedDepth(uint32_t address, uint32_t w
     std::vector<VkImageView> views;
     if (old.view) views.push_back(old.view);
     for (auto& [k, v] : old.texture_views) views.push_back(v);
-    im.Retire(old.image, old.memory, std::move(views), im.frame);
+    if (old.borrowed_direct) {
+      im.Retire(VK_NULL_HANDLE, VK_NULL_HANDLE, std::move(views), im.frame);
+    } else {
+      im.Retire(old.image, old.memory, std::move(views), im.frame);
+    }
     for (auto& sized : old.sized) {
       std::vector<VkImageView> sized_views;
       for (auto& [k, v] : sized->views) sized_views.push_back(v);
@@ -1237,6 +1340,120 @@ ResolveDestination* TextureCache::BindBorrowedDepth(uint32_t address, uint32_t w
   return result;
 }
 
+ResolveDestination* TextureCache::BindDirectDepth(uint32_t address, uint32_t width,
+                                                  uint32_t height, VkFormat format,
+                                                  uint32_t host_swizzle, VkImage image) {
+  Impl& im = *impl_;
+  auto it = im.resolve_destinations.find(address);
+  if (it != im.resolve_destinations.end()) {
+    ResolveDestination& old = *it->second;
+    if (old.borrowed_direct && old.depth && old.image == image && old.width == width &&
+        old.height == height && old.format == format) {
+      old.host_swizzle = host_swizzle;
+      old.last_written_frame = im.frame;
+      return &old;
+    }
+    std::vector<VkImageView> views;
+    if (old.view) views.push_back(old.view);
+    for (auto& [k, v] : old.texture_views) views.push_back(v);
+    if (old.borrowed_direct) {
+      im.Retire(VK_NULL_HANDLE, VK_NULL_HANDLE, std::move(views), im.frame);
+    } else {
+      im.Retire(old.image, old.memory, std::move(views), im.frame);
+    }
+    for (auto& sized : old.sized) {
+      std::vector<VkImageView> sized_views;
+      for (auto& [k, v] : sized->views) sized_views.push_back(v);
+      im.Retire(sized->image, sized->memory, std::move(sized_views), im.frame);
+    }
+    im.resolve_destinations.erase(it);
+  }
+  auto dest = std::make_unique<ResolveDestination>();
+  dest->address = address;
+  dest->width = width;
+  dest->height = height;
+  dest->format = format;
+  dest->depth = true;
+  dest->borrowed_direct = true;
+  dest->host_swizzle = host_swizzle;
+  dest->last_written_frame = im.frame;
+  dest->image = image;
+  dest->memory = VK_NULL_HANDLE;
+  dest->view = VK_NULL_HANDLE;
+  im.memo.clear();
+  ++im.answers_epoch;
+  ResolveDestination* result = dest.get();
+  im.resolve_destinations.emplace(address, std::move(dest));
+  return result;
+}
+
+void TextureCache::UnbindDirectDepth(VkImage image) {
+  if (!image) return;
+  Impl& im = *impl_;
+  bool removed = false;
+  for (auto it = im.resolve_destinations.begin(); it != im.resolve_destinations.end();) {
+    ResolveDestination& dest = *it->second;
+    if (dest.borrowed_direct && dest.image == image) {
+      std::vector<VkImageView> views;
+      if (dest.view) views.push_back(dest.view);
+      for (auto& [k, v] : dest.texture_views) views.push_back(v);
+      im.Retire(VK_NULL_HANDLE, VK_NULL_HANDLE, std::move(views), im.frame);
+      for (auto& sized : dest.sized) {
+        std::vector<VkImageView> sized_views;
+        for (auto& [k, v] : sized->views) sized_views.push_back(v);
+        im.Retire(sized->image, sized->memory, std::move(sized_views), im.frame);
+      }
+      it = im.resolve_destinations.erase(it);
+      removed = true;
+    } else {
+      ++it;
+    }
+  }
+  if (removed) {
+    im.memo.clear();
+    ++im.answers_epoch;
+  }
+}
+
+void TextureCache::MarkResolveRead(uint32_t address) {
+  Impl& im = *impl_;
+  auto it = im.resolve_destinations.find(address);
+  if (it == im.resolve_destinations.end()) return;
+  ResolveDestination& dest = *it->second;
+  dest.ever_read = true;
+  dest.ever_sampled_by_draw = true;
+  dest.consecutive_unread_resolves = 0;
+  dest.last_ordinal_read = true;
+  if (dest.last_ordinal < ResolveDestination::kMaxResolveOrdinals) {
+    dest.ordinal_unread_streak[dest.last_ordinal] = 0;
+    if (dest.last_ordinal_skipped) {
+      dest.ordinal_cooldown[dest.last_ordinal] = 300;
+      dest.last_ordinal_skipped = false;
+    }
+  }
+}
+
+void TextureCache::EndFrameResolveOrdinals() {
+  Impl& im = *impl_;
+  for (auto& [addr, dp] : im.resolve_destinations) {
+    ResolveDestination& dest = *dp;
+    if (dest.last_ordinal < ResolveDestination::kMaxResolveOrdinals) {
+      if (dest.last_ordinal_read) {
+        dest.ordinal_unread_streak[dest.last_ordinal] = 0;
+      } else if (!dest.last_ordinal_skipped) {
+        if (dest.ordinal_cooldown[dest.last_ordinal] > 0) {
+          --dest.ordinal_cooldown[dest.last_ordinal];
+        } else {
+          ++dest.ordinal_unread_streak[dest.last_ordinal];
+        }
+      }
+    }
+    dest.last_ordinal = UINT32_MAX;
+    dest.last_ordinal_read = false;
+    dest.last_ordinal_skipped = false;
+  }
+}
+
 ResolveDestination* TextureCache::GetResolveDestination(uint32_t address, uint32_t width,
                                                         uint32_t height, VkFormat format,
                                                         uint32_t host_swizzle,
@@ -1247,7 +1464,8 @@ ResolveDestination* TextureCache::GetResolveDestination(uint32_t address, uint32
   auto it = im.resolve_destinations.find(address);
   if (it != im.resolve_destinations.end()) {
     ResolveDestination& dest = *it->second;
-    if (dest.width >= width && dest.height >= height && dest.format == format) {
+    if (!dest.borrowed_direct && dest.width >= width && dest.height >= height &&
+        dest.format == format) {
       if (dest.host_swizzle != host_swizzle) {
         dest.host_swizzle = host_swizzle;
       }
@@ -1259,7 +1477,11 @@ ResolveDestination* TextureCache::GetResolveDestination(uint32_t address, uint32
     std::vector<VkImageView> views;
     if (dest.view) views.push_back(dest.view);
     for (auto& [k, v] : dest.texture_views) views.push_back(v);
-    im.Retire(dest.image, dest.memory, std::move(views), im.frame);
+    if (dest.borrowed_direct) {
+      im.Retire(VK_NULL_HANDLE, VK_NULL_HANDLE, std::move(views), im.frame);
+    } else {
+      im.Retire(dest.image, dest.memory, std::move(views), im.frame);
+    }
     for (auto& sized : dest.sized) {
       std::vector<VkImageView> sized_views;
       for (auto& [k, v] : sized->views) sized_views.push_back(v);
@@ -1419,6 +1641,9 @@ VkImageView TextureCache::GetViewUncached(const xenos::xe_gpu_texture_fetch_t& f
     }
     if (it != im.resolve_destinations.end()) {
       ResolveDestination& dest = *it->second;
+      dest.ever_read = true;
+      dest.ever_sampled_by_draw = true;
+      dest.consecutive_unread_resolves = 0;
       uint32_t swizzle = GuestToHostSwizzle(fetch.swizzle, dest.host_swizzle);
       const uint32_t fetch_width = width_minus_1 + 1, fetch_height = height_minus_1 + 1;
       if ((fetch_width != dest.width || fetch_height != dest.height) && fetch_width <= 8192 &&
@@ -1592,6 +1817,16 @@ VkImageView TextureCache::GetViewUncached(const xenos::xe_gpu_texture_fetch_t& f
 
   // The content, hashed at most once per frame for each layout.
   Impl::Checked& checked = im.checked[key_hash];
+  if (fetch.tiled) {
+    if (!checked.extents_ready) {
+      ComputeExactTiledExtents(layout, width, height, layers, mip_max_level, format,
+                               base_page != 0, mip_page != 0, checked.exact_base_size,
+                               checked.exact_mip_size);
+      checked.extents_ready = true;
+    }
+    base_size = checked.exact_base_size;
+    mip_size = checked.exact_mip_size;
+  }
   uint64_t texture_hash;
   if (checked.frame == im.frame) {
     texture_hash = checked.texture_hash;

@@ -80,7 +80,7 @@ if(GH3_SWITCH_JOB_WAITS)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     set(_gh3_job_waits_output "${CMAKE_CURRENT_BINARY_DIR}/guest-job-waits")
     set(_gh3_job_waits_script "${CMAKE_SOURCE_DIR}/tools/prepare_switch_job_waits.py")
-    foreach(_unit IN ITEMS 36 53 59 67 72 75 100 116 117 125)
+    foreach(_unit IN ITEMS 36 53 59 67 72 75 80 100 116 117 125)
         set(_source "${GH3_GENERATED_DIR}/gh3_recomp.${_unit}.cpp")
         list(REMOVE_ITEM GENERATED_SOURCES "${_source}")
         list(APPEND _gh3_job_waits_inputs "${_source}")
@@ -123,6 +123,8 @@ endif()
 add_executable(gh3 src/main.cpp
     src/custom_songs.cpp
     src/switch_audio_probe.cpp
+    src/switch_dsp_reverb.cpp
+    src/switch_skinning_neon.cpp
     src/switch_pcm_credits.cpp
     src/native/gh3_native_system.cpp
     src/native/native_renderer.cpp

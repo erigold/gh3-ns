@@ -96,6 +96,11 @@ UNITS = {
   gh3::jobs::NotifyQueue();''', 1)]),
     116: ('82314440', [(call_at('82314464', '824B0068'), r'''\1
   gh3::jobs::NotifyQueue();''', 1)]),
+    80: ('822BF210', [
+        literal('\tREX_STORE_U32(ctx.r31.u32 + 20, ctx.r11.u32);', '''
+  gh3::jobs::ReleaseU32BE(reinterpret_cast<uint32_t*>(REX_RAW_ADDR(ctx.r31.u32 + 20)), ctx.r11.u32);
+  gh3::jobs::NotifyRenderGen();'''),
+    ]),
     100: ('822BF0F8', [
         literal(PROLOGUE, PROLOGUE + '''
   const uint32_t vblank_step = gh3::jobs::VblankStepOverride();
@@ -131,12 +136,27 @@ UNITS = {
 \tctx.lr = 0x822BF148;
 \tsub_822CA1B8(ctx, base);
   }'''),
+        literal('''\t// cmpldi cr6,r10,2
+\tcr6.compare<uint64_t>(ctx.r10.u64, 2, xer);''', '''\t// cmpldi cr6,r10,2 (D6: signed check avoids 2-vblank penalty on cur > tgt underflow)
+  if (gh3::jobs::VblankSignedClampEnabled()) {
+    cr6.compare<int64_t>(ctx.r10.s64, 2, xer);
+  } else {
+    cr6.compare<uint64_t>(ctx.r10.u64, 2, xer);
+  }'''),
         literal('''\tcr6.compare<int32_t>(ctx.r11.s32, 0, xer);
 \t// beq cr6,0x822bf1a8
 \tif (cr6.eq) goto loc_822BF1A8;''', '''\tcr6.compare<int32_t>(ctx.r11.s32, 0, xer);
 \t// beq cr6,0x822bf1a8
 \tif (cr6.eq) goto loc_822BF1A8_pump;'''),
-        literal('loc_822BF1A8:', '''loc_822BF1A8_pump:
+        literal('''loc_822BF1A8:
+\t// lwz r11,24(r28)
+\tctx.r11.u64 = REX_LOAD_U32(ctx.r28.u32 + 24);
+\t// lwz r10,20(r28)
+\tctx.r10.u64 = REX_LOAD_U32(ctx.r28.u32 + 20);
+\t// cmplw cr6,r11,r10
+\tcr6.compare<uint32_t>(ctx.r11.u32, ctx.r10.u32, xer);
+\t// beq cr6,0x822bf1a8
+\tif (cr6.eq) goto loc_822BF1A8;''', '''loc_822BF1A8_pump:
   if (defer_idle_pump) {
 \tctx.r11.s64 = -2104557568;
 \tctx.r31.s64 = ctx.r11.s64 + -2592;
@@ -146,7 +166,17 @@ UNITS = {
 \tctx.lr = 0x822BF148;
 \tsub_822CA1B8(ctx, base);
   }
-loc_822BF1A8:'''),
+loc_822BF1A8:
+  {
+    const uint32_t rg_ticket = gh3::jobs::RenderGenTicket();
+    ctx.r11.u64 = REX_LOAD_U32(ctx.r28.u32 + 24);
+    ctx.r10.u64 = gh3::jobs::AcquireU32BE(reinterpret_cast<uint32_t*>(REX_RAW_ADDR(ctx.r28.u32 + 20)));
+    cr6.compare<uint32_t>(ctx.r11.u32, ctx.r10.u32, xer);
+    if (cr6.eq) {
+      gh3::jobs::WaitForRenderGen(rg_ticket);
+      goto loc_822BF1A8;
+    }
+  }'''),
     ]),
 }
 

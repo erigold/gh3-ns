@@ -58,6 +58,8 @@ struct ResolveDestination {
   // F3.3: a depth image the render target handed over instead of copying it. The translated shaders
   // sample it as depth (the image, not an R32 copy of it); views use the depth aspect.
   bool depth = false;
+  // D5.2-D: non-owning direct reference to a RenderTarget's depth VkImage (do not destroy image/memory).
+  bool borrowed_direct = false;
   VkImage image = VK_NULL_HANDLE;
   VkDeviceMemory memory = VK_NULL_HANDLE;
   // Plain 2D view, for presenting.
@@ -85,6 +87,31 @@ struct ResolveDestination {
     bool filled = false;
   };
   std::vector<std::unique_ptr<Sized>> sized;
+  // D3-B: exact provenance of last non-scaled resolve copy written into this destination.
+  bool last_resolve_valid = false;
+  bool last_resolve_is_depth = false;
+  VkImage last_resolve_src_image = VK_NULL_HANDLE;
+  uint64_t last_resolve_src_gen = 0;
+  int32_t last_resolve_x0 = 0;
+  int32_t last_resolve_y0 = 0;
+  uint32_t last_resolve_w = 0;
+  uint32_t last_resolve_h = 0;
+  VkFormat last_resolve_format = VK_FORMAT_UNDEFINED;
+  uint32_t last_resolve_swizzle = 0;
+  // D5.2: demand-tracking for unread resolves and frontbuffer direct-swap safety.
+  bool ever_read = false;
+  bool ever_sampled_by_draw = false;
+  bool deferred_stale = false;
+  uint32_t consecutive_unread_resolves = 0;
+  // D5.2-C: per-frame resolve ordinal liveness tracking (catches dead 1-of-N resolves per frame).
+  static constexpr uint32_t kMaxResolveOrdinals = 8;
+  uint64_t frame_resolve_epoch = ~uint64_t(0);
+  uint32_t frame_resolve_ordinal = 0;
+  uint32_t last_ordinal = UINT32_MAX;
+  bool last_ordinal_read = false;
+  bool last_ordinal_skipped = false;
+  uint32_t ordinal_cooldown[kMaxResolveOrdinals] = {};
+  uint32_t ordinal_unread_streak[kMaxResolveOrdinals] = {};
 };
 
 struct TextureCacheStats {
@@ -161,6 +188,13 @@ class TextureCache {
   ResolveDestination* BindBorrowedDepth(uint32_t address, uint32_t width, uint32_t height,
                                        VkFormat format, uint32_t host_swizzle, VkImage image,
                                        VkDeviceMemory memory, VkCommandBuffer commands);
+  // D5.2-D: non-owning direct depth binding pointing at a RenderTarget's VkImage (zero copy, zero alloc).
+  ResolveDestination* BindDirectDepth(uint32_t address, uint32_t width, uint32_t height,
+                                      VkFormat format, uint32_t host_swizzle, VkImage image);
+  void UnbindDirectDepth(VkImage image);
+  // D5.2-C: per-draw resolve read notification and end-of-frame ordinal finalization.
+  void MarkResolveRead(uint32_t address);
+  void EndFrameResolveOrdinals();
   // After a resolve wrote dest (transfer writes recorded in commands): brings
   // its sized copies up to date.
   void CopyToSized(ResolveDestination& dest, VkCommandBuffer commands);
@@ -171,6 +205,10 @@ class TextureCache {
                                          int32_t dest_x, int32_t dest_y, uint32_t width,
                                          uint32_t height)>;
   void SetComputeCopy(ComputeCopy copy);
+  // Returns a plain 2D color view of an image with exact guest-to-host swizzle (for direct Swap).
+  VkImageView CreateSwizzledColorView2D(VkImage image, VkFormat format, uint32_t guest_swizzle,
+                                        uint32_t host_swizzle) const;
+  static uint32_t ComposeSwizzle(uint32_t guest_swizzle, uint32_t host_swizzle);
   // Whether images of this format can be written by the compute copy.
   bool StorageCapable(VkFormat format);
 
