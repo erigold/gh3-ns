@@ -53,16 +53,29 @@ def test_vblank_step_override_and_deferred_idle_pump():
         '\t// bl 0x8214cdd0\n\tctx.lr = 0x822BF140;\n\tsub_8214CDD0(ctx, base);\n'
         '\t// mr r4,r31\n\tctx.r4.u64 = ctx.r31.u64;\n'
         '\t// bl 0x822ca1b8\n\tctx.lr = 0x822BF148;\n\tsub_822CA1B8(ctx, base);\n'
+        '\t// cmpldi cr6,r10,2\n\tcr6.compare<uint64_t>(ctx.r10.u64, 2, xer);\n'
         '\tcr6.compare<int32_t>(ctx.r11.s32, 0, xer);\n'
         '\t// beq cr6,0x822bf1a8\n'
         '\tif (cr6.eq) goto loc_822BF1A8;\n'
-        'loc_822BF1A8:\n\tif (cr6.eq) goto loc_822BF1A8;\n}\n'
+        'loc_822BF1A8:\n'
+        '\t// lwz r11,24(r28)\n\tctx.r11.u64 = REX_LOAD_U32(ctx.r28.u32 + 24);\n'
+        '\t// lwz r10,20(r28)\n\tctx.r10.u64 = REX_LOAD_U32(ctx.r28.u32 + 20);\n'
+        '\t// cmplw cr6,r11,r10\n\tcr6.compare<uint32_t>(ctx.r11.u32, ctx.r10.u32, xer);\n'
+        '\t// beq cr6,0x822bf1a8\n\tif (cr6.eq) goto loc_822BF1A8;\n}\n'
     )
     tool = helper()
+    assert 80 in tool.UNITS
     assert 100 in tool.UNITS
     transformed = tool.edit_function(source, *tool.UNITS[100])
     assert 'if (vblank_step && vblank_step <= 2 && ctx.r3.u32 == 1)' in transformed
     assert 'if (!defer_idle_pump) {' in transformed
+    assert 'if (gh3::jobs::VblankSignedClampEnabled()) {' in transformed
+    assert 'cr6.compare<int64_t>(ctx.r10.s64, 2, xer);' in transformed
     assert 'if (cr6.eq) goto loc_822BF1A8_pump;' in transformed
     assert 'loc_822BF1A8_pump:\n  if (defer_idle_pump) {' in transformed
-    assert 'loc_822BF1A8:\n\tif (cr6.eq) goto loc_822BF1A8;' in transformed
+    assert 'gh3::jobs::WaitForRenderGen(rg_ticket);' in transformed
+
+    notify_src = 'DEFINE_REX_FUNC(sub_822BF210) {\n\tREX_STORE_U32(ctx.r31.u32 + 20, ctx.r11.u32);\n}\n'
+    notify_out = tool.edit_function(notify_src, *tool.UNITS[80])
+    assert 'gh3::jobs::ReleaseU32BE(' in notify_out
+    assert 'gh3::jobs::NotifyRenderGen();' in notify_out
