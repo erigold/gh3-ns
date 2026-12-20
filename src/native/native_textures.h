@@ -101,6 +101,7 @@ struct ResolveDestination {
   // D5.2: demand-tracking for unread resolves and frontbuffer direct-swap safety.
   bool ever_read = false;
   bool ever_sampled_by_draw = false;
+  bool deferred_stale = false;
   uint32_t consecutive_unread_resolves = 0;
   // D5.2-C: per-frame resolve ordinal liveness tracking (catches dead 1-of-N resolves per frame).
   static constexpr uint32_t kMaxResolveOrdinals = 8;

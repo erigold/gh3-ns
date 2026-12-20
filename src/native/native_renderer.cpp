@@ -673,6 +673,8 @@ struct Renderer::Impl {
   std::unordered_set<uint32_t> known_frontbuffers;
   uint64_t d5_direct_fb_swaps = 0;
   uint64_t d5_deferred_fb_flushes = 0;
+  uint64_t d5_stale_fb_swaps_held = 0;
+  bool presenter_has_frame = false;
   uint64_t d5_unread_resolves_skipped = 0;
   uint64_t d5_dead_ordinal_resolves_skipped = 0;
   uint64_t d5_direct_depth_resolves = 0;
@@ -3298,6 +3300,7 @@ void Renderer::Impl::SyncAliasTarget(RenderTarget* target) {
 void Renderer::Impl::BlitTarget(RenderTarget* source, RenderTarget* target, int32_t src_w,
                                 int32_t src_h, int32_t dst_w, int32_t dst_h, VkFilter filter) {
   RT_TRACE("blit {} {}x{} -> {} {}x{}", frame, RtName(source), src_w, src_h, RtName(target), dst_w, dst_h);
+  FlushDeferredFrontbufferResolve(target, 0);
   BeginRecording();
   ProfileMark((kProfileCopy << 60) | (uint64_t(target->key.is_depth & 1) << 55) |
               ((uint64_t(dst_w) & 0xFFFF) << 16) | (uint64_t(dst_h) & 0xFFFF));
@@ -4171,6 +4174,7 @@ void Renderer::Impl::RestoreTargetContent(RenderTarget* rt) {
   }
   ++resolve_ownership.restores;
   resolve_ownership.restore_bytes += uint64_t(rt->width) * rt->height * 4;
+  FlushDeferredFrontbufferResolve(rt, 0);
   EndPass();
   FlushResolveBarrier();
   VkCommandBuffer c = cmd();
@@ -6013,6 +6017,7 @@ void Renderer::Impl::Resolve() {
         deferred_fb_resolve.height = height;
         deferred_fb_resolve.format = dest_format;
         deferred_fb_resolve.host_swizzle = host_swizzle;
+        dest->deferred_stale = true;
         dest->last_resolve_valid = false;
       } else if (!scaled && !msaa && !is_depth && !copy_control.color_clear_enable &&
                  !copy_control.depth_clear_enable && dest->sized.empty() && !dest->ever_read &&
@@ -6063,6 +6068,7 @@ void Renderer::Impl::Resolve() {
           // Dead ordinal (0 reads across 16+ consecutive frames, never read at this ordinal).
         } else {
         did_copy = true;
+        dest->deferred_stale = false;
         dest->last_resolve_valid = false;
         if (scaled) {
           // Samples drawn as pixels: the resolve averages each pixel's samples,
@@ -6429,10 +6435,10 @@ void Renderer::Impl::Resolve() {
   if (frame >= d3_last_log_frame + 300) {
     d3_last_log_frame = frame;
     REXLOG_INFO("[native] D3 EDRAM: direct_alias_clears={} unmodified_resolves_skipped={} | "
-                "D5 resolves: direct_fb_swaps={} deferred_fb_flushes={} unread_skipped={} "
-                "dead_ord_skipped={} direct_depth={}",
+                "D5 resolves: direct_fb_swaps={} deferred_fb_flushes={} stale_fb_held={} "
+                "unread_skipped={} dead_ord_skipped={} direct_depth={}",
                 d3_direct_alias_clears, d3_unmodified_resolves_skipped, d5_direct_fb_swaps,
-                d5_deferred_fb_flushes, d5_unread_resolves_skipped,
+                d5_deferred_fb_flushes, d5_stale_fb_swaps_held, d5_unread_resolves_skipped,
                 d5_dead_ordinal_resolves_skipped, d5_direct_depth_resolves);
   }
 }
@@ -6456,6 +6462,7 @@ void Renderer::Impl::FlushDeferredFrontbufferResolve(const RenderTarget* written
   const bool tight_barriers = REXCVAR_GET(gh3_native_tight_resolve_barriers);
   if (ComputeColorCopy(c, p.source->view, dest->view, 0, 0, 0, 0, p.width, p.height,
                        !tight_barriers)) {
+    dest->deferred_stale = false;
     resolve_barrier_pending = true;
     ++d5_deferred_fb_flushes;
   }
@@ -6531,15 +6538,25 @@ void Renderer::Impl::Swap(rex::ui::Presenter* presenter, uint32_t frontbuffer, u
       ++d5_direct_fb_swaps;
     }
   }
+  bool held_stale_fb = false;
   if (!source_view) {
     if (deferred_fb_resolve.active && deferred_fb_resolve.address == address) {
       FlushDeferredFrontbufferResolve(nullptr, address);
     }
-    source_view =
-        textures.GetResolveDestinationView2D(address, guest_swizzle, &source_width, &source_height);
+    const ResolveDestination* fallback_dest = textures.FindResolveDestination(address);
+    if (fallback_dest && fallback_dest->deferred_stale && presenter_has_frame) {
+      // D5.2-A deferred previous resolves to this frontbuffer, so fallback_dest->image still
+      // holds stale initial-clear/boot pixels (black). Hold the presenter's last valid frame
+      // instead of flashing the stale black image on no_resolve swaps.
+      held_stale_fb = true;
+      ++d5_stale_fb_swaps_held;
+    } else {
+      source_view = textures.GetResolveDestinationView2D(address, guest_swizzle, &source_width,
+                                                         &source_height);
+    }
   }
   static uint32_t missing_logged = 0;
-  if (!source_view && missing_logged < 8) {
+  if (!source_view && !held_stale_fb && missing_logged < 8) {
     ++missing_logged;
     REXLOG_WARN("[native] Nothing was resolved to the frontbuffer {:08X} ({}x{})", address, width,
                 height);
@@ -6625,6 +6642,9 @@ void Renderer::Impl::Swap(rex::ui::Presenter* presenter, uint32_t frontbuffer, u
           context.SetIs8bpc(true);
           return true;
         });
+    if (accepted) {
+      presenter_has_frame = true;
+    }
   }
   Submit();
 #if defined(__SWITCH__)
@@ -6632,8 +6652,8 @@ void Renderer::Impl::Swap(rex::ui::Presenter* presenter, uint32_t frontbuffer, u
     const ResolveDestination* capture_dest = textures.FindResolveDestination(address);
     const bool capture_fresh =
         source_view && capture_dest && !capture_dest->depth && capture_dest->last_written_frame == frame;
-    CaptureSwap(presenter != nullptr && source_view != VK_NULL_HANDLE, capture_fresh, accepted,
-                false, swap_frame.resolve_count);
+    CaptureSwap(presenter != nullptr && (source_view != VK_NULL_HANDLE || held_stale_fb),
+                capture_fresh, accepted, false, swap_frame.resolve_count);
   }
 #endif
   if (REXCVAR_GET(gh3_native_swap_log)) {
