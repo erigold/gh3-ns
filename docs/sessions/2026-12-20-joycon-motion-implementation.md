@@ -163,3 +163,22 @@ Se jugó Slow Ride en Fácil con el NRO de `17d0faa`. La captura `during-2.jpg` 
 El Whammy derecho registró salida intermedia de 4 090–13 627 y saturación a 32 767 en otras excursiones, con regreso a cero entre giros. La sesión exportó 8 114 swaps sin desbordamiento y confirmó 1280×720 portátil con 28 muestras a 1020,0 / 460,8 / 1331,2 MHz. El tramo de 52 s de gameplay entre las 23:38:28 y 23:39:20, con la consola de depuración cerrada, dio 27,942 FPS de cuadros nuevos y p95/p99 de 66,600/66,807 ms. Hubo aperturas de la consola de depuración fuera de ese tramo. La toma fue manual, con trazas y en otra canción que el replay de `a2d52a3`; la regresión y la paridad controlada siguen abiertas. Evidencia en `out/phase72/t16c/physical-fused-gameplay/` y `out/phase72/t16c/physical-fused-gameplay-evidence/`.
 
 **PHYSICAL GAMEPLAY PASS.** El jugador confirmó las dos activaciones de Star Power al levantar el Joy-Con izquierdo en la misma canción, que el gesto se sintió bien y que no observó micropantallazos negros. La segunda pulsación de la combinación de botones fue accidental. El registro separa el gesto de inclinación del atajo de exportación. El giro derecho a 30° de carrera máxima, probado también en la partida física anterior, conservó la respuesta proporcional.
+
+## Comparación final con movimiento apagado
+
+**REGRESSION PASS.** El T16C como jugador 1 completó el mismo replay de *Hit Me With Your Best Shot* en Fácil, Backyard Bash, con movimiento y perfil guitarra apagados. Ambos NRO usaron el mismo TOML, la misma caché de pruebas y el mismo calentamiento de 15 s. El perfilador confirmó 1280×720 portátil, límite de 30 FPS y 1020,0 / 460,8 / 1331,2 MHz en ambas partidas.
+
+| Build | Notas | FPS nuevos | p95 / p99 | Intervalos ≥100 ms |
+| --- | ---: | ---: | ---: | ---: |
+| `17d0faa` | 95 % | 29,948 | 33,489 / 33,617 ms | 0 |
+| `a2d52a3` | 94 % | 29,930 | 33,487 / 33,628 ms | 0 |
+
+Los dos tramos completos de 167,121 s mantuvieron el audio sin underruns y el envío del T16C sin demoras superiores a 20 ms. La mediana de envío de trastes fue 5,02 ms en el NRO corregido y 7,15 ms en la línea base. La comparación verifica la paridad de cadencia con movimiento apagado. Para cuantificar el costo de los sensores físicos con movimiento activo queda pendiente una comparación en la misma canción y escenario, con las trazas apagadas. Evidencia en `out/phase72/t16c/motion-off-fused-retry/` y `out/phase72/t16c/baseline-after-fused/`.
+
+## Confirmación sintética en el NRO final
+
+**SYNTHETIC GAMEPLAY PASS.** Se repitió el guion del T16C con movimiento sintético en el NRO de `17d0faa`. La primera inclinación positiva ocurrió con el medidor por debajo de la carga necesaria. Después de regresar a neutral y cargar el medidor, la captura 034 mostró «Star Power Ready» y la 035 mostró la activación por inclinación positiva. Las capturas 036 y 037 confirmaron por separado carga disponible y activación por Minus. La prueba complementa el rechazo de la inclinación negativa y la validación de Whammy de los ensayos sintéticos previos. El rearme con dos activaciones cargadas quedó verificado en la partida física.
+
+Entre los segundos 3,847 y 100 de la misma canción y escenario, el modo sintético produjo 29,963 FPS de cuadros nuevos, p95 de 33,481 ms y p99 de 33,614 ms. La línea base en ese recorte dio 29,921 FPS, 33,487 ms y 33,628 ms. Ninguno tuvo intervalos de 100 ms o más. Evidencia en `out/phase72/t16c/synthetic-fused-replay/`.
+
+Tras la última toma se cotejaron por FTP el `gh3.toml` instalado y la configuración stock de sys-clk. Ambos SHA-256 coincidieron con los respaldos.
