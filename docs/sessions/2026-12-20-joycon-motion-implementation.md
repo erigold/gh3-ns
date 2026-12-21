@@ -139,3 +139,19 @@ Se verificó el NRO `e5d2b69` con `tools/check_nro.py`, la serie SDK completa, 3
 - Izquierdo. Dos excursiones distintas publicaron 32 767, con reposo entre ambas. Los máximos angulares trazados fueron 35,4° y 44,9°, inferiores al umbral anterior de 45°.
 - Derecho. La pose de 15,8° dio hasta 9 556 de 32 767. A 30,2° se registró el máximo de 32 767. El canal volvió a cero entre giros.
 - Evidencia del TOML aplicado en `out/phase72/t16c/physical-25-30-config/` y trazas de la consola en `out/phase72/t16c/physical-25-30-evidence/`. Quedan abiertos el segundo disparo con carga dentro de la misma canción usando el ajuste nuevo, la regresión del replay y una comparación de frametimes con los Joy-Con físicos y las trazas apagadas.
+
+## Partida física con 25° y 30°
+
+El jugador confirmó que el Whammy respondió bien en Slow Ride, mientras que Star Power siguió costando varios intentos. El carrier derecho alcanzó 25 142 de 32 767 a 25,3°. En el izquierdo, los únicos dos valores altos registrados en la traza de 200 ms coincidieron con inclinaciones aparentes de 157,2° y 155,4°, rodeadas de muestras con aceleración fuera de rango. A las 22:18:39.242 y 22:18:39.454 hubo muestras válidas unos 32° y 41° sobre el reposo, pero la recuperación exigía volver a neutral y mantuvo RY en −13 057. La traza no prueba dos activaciones en el juego.
+
+La toma diagnóstica fue a 1280×720 con frecuencias stock 1020,0 / 460,8 / 1331,2 MHz. Se exportaron 6 523 swaps sin desbordamiento. En el tramo de 35 s entre las capturas de juego de las 22:18:23 y 22:18:58 se midieron aproximadamente 26,9 FPS de cuadros nuevos, con p95 de 66,65 ms y p99 de 66,82 ms. El log registra compilación de shaders y pipelines en esta sesión. La toma manual con trazas y otro recorrido por la canción queda fuera de la comparación controlada con `a2d52a3`. Evidencia en `out/phase72/t16c/physical-rearm-25-30-evidence/`.
+
+## Orientación fusionada para Star Power
+
+La prueba física corta del izquierdo registró 1 727 entradas de `HidSixAxisSensorState.direction`. La fusión estaba habilitada en el handle izquierdo. La tercera columna negada coincidió con la gravedad medida en reposo, con una diferencia angular mediana de 0,19° en X y un p99 de 2,33° para muestras de poca aceleración y giro. Durante el levantamiento de las 22:26:40, la aceleración cruda cayó a 0,51 G y subió hasta 1,48 G. La orientación superó el umbral de 25° en seis lecturas en las que el acelerómetro estaba fuera de rango. Evidencia en `out/phase72/t16c/physical-fusion-probe-evidence/`.
+
+Star Power usa esa orientación en el plano X invertido. La aceleración cruda y el giro siguen comprobando la quietud al calibrar y en la recuperación tras perder orientación. El proveedor sintético construye la matriz y recorre el mismo procesamiento. Los umbrales físicos siguen en 25°/30° desde el TOML. El caso host reproduce una falsa inclinación aparente de 155°, un gesto hacia abajo, tres lecturas altas durante un levantamiento rápido, retorno a neutral, rearme y caducidad.
+
+El commit `17d0faa` pasó la aplicación de la serie SDK y las 364 pruebas host. El NRO enlazó completo y pasó `tools/check_nro.py`. Artefacto privado `out/phase72/build/joycon-motion-fused/gh3-joycon-motion-fused.nro`, SHA-256 `c8f4e5867bae0dcdfe8b1e75c2087b5354b27394a0f001af808c206d70ab5d44`.
+
+Para validar el ajuste físico, sostener ambos Joy-Con en el agarre habitual durante el arranque y volver a esa postura entre gestos. En la toma diagnóstica, el agarre posterior al arranque llegó a desplazarse más de 15° respecto al reposo inicial, suficiente para impedir el rearme. La toma del menú valida la convención de la matriz. Quedan pendientes dos activaciones con el medidor cargado en la misma canción en el NRO corregido, la regresión del replay y la paridad de rendimiento con trazas apagadas.
