@@ -237,6 +237,7 @@ against `config/supported_dumps.json`) and `DATA/` directory locally to build an
 
 
 def write_guest_build_cmake(path: Path) -> None:
+    nro_author = (ROOT / "cmake" / "nro-author.txt").read_text(encoding="utf-8").strip()
     content = r"""# Standalone Switch guest builder consuming a prebuilt GH3 Runtime SDK bundle.
 # Compiles user-generated gh3_recomp C++ sources from default.xex and links them
 # against libgh3_runtime_open.a + ReXGlue SDK + Mesa/NVK into gh3.nro.
@@ -251,7 +252,7 @@ set(GH3_GENERATED_DIR "" CACHE PATH "User-generated default.xex C++ directory")
 set(GH3_SWITCH_JOB_WAITS ON CACHE BOOL "Apply Switch job waits to 11 guest units")
 set(GH3_LTO_JOBS 6 CACHE STRING "GCC LTO link/compile parallelism")
 set(GH3_NRO_NAME "Guitar Hero III: Legends of Rock" CACHE STRING "NACP title")
-set(GH3_NRO_AUTHOR "Guillerme Manhaes" CACHE STRING "NACP author")
+set(GH3_NRO_AUTHOR "@NRO_AUTHOR@" CACHE STRING "NACP author")
 set(GH3_NRO_VERSION "0.5.0-builder" CACHE STRING "NACP version")
 set(GH3_NRO_ICON "" CACHE FILEPATH "Optional custom 256x256 JPEG icon")
 
@@ -379,7 +380,7 @@ add_custom_command(TARGET gh3 POST_BUILD
     COMMENT "Packaging gh3.nro from Runtime SDK + user guest objects"
     VERBATIM)
 """
-    path.write_text(content, encoding="utf-8")
+    path.write_text(content.replace("@NRO_AUTHOR@", nro_author), encoding="utf-8")
 
 
 def copy_tree_clean(src: Path, dst: Path) -> None:

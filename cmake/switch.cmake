@@ -222,5 +222,9 @@ else()
     set(GH3_NRO_VERSION "${GH3_VERSION}")
 endif()
 message(STATUS "gh3: versão do NRO ${GH3_NRO_VERSION}")
-rexglue_switch_add_nro(gh3 NAME "${GH3_NRO_NAME}" AUTHOR "Guillerme Manhaes"
+if(NOT DEFINED GH3_NRO_AUTHOR)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/nro-author.txt")
+    file(STRINGS "${CMAKE_CURRENT_LIST_DIR}/nro-author.txt" GH3_NRO_AUTHOR LIMIT_COUNT 1 ENCODING UTF-8)
+endif()
+rexglue_switch_add_nro(gh3 NAME "${GH3_NRO_NAME}" AUTHOR "${GH3_NRO_AUTHOR}"
     VERSION "${GH3_NRO_VERSION}" ICON "${GH3_NRO_ICON}")
