@@ -193,3 +193,39 @@ Se comparó `a2d52a3` con movimiento apagado y `17d0faa` con los sensores de amb
 | `17d0faa`, Joy-Con activos | 23,817 | 66,833 / 67,040 ms | 91,409 ms | 0 |
 
 El jugador percibió bajones en ambos NRO y confirmó que no vio micropantallazos negros en el corregido. La prueba confirma cadencia comparable en ese tramo con los sensores físicos activos. El tiempo de cuadro máximo fue más alto en el candidato y el objetivo de 30 FPS sostenidos quedó por encima de las dos tomas manuales. El replay automatizado anterior usa su propio perfil de rendimiento y sirve como comparación con movimiento apagado. Evidencia en `out/phase72/t16c/physical-perf-baseline-evidence/` y `out/phase72/t16c/physical-perf-enabled-evidence/`. Las señales PCM para alinear el juego se conservan junto a los respectivos lanzamientos.
+
+## Diagnóstico de la brecha 22–24 FPS físicos vs ~30 FPS automatizados
+
+**Conclusión [CONFIRMADO — problema preexistente de configuración, sin regresión por controles de movimiento]:** Las condiciones de lanzamiento entre las pruebas automatizadas (~29,95 FPS) y las partidas físicas (22,8–23,8 FPS) **no fueron equivalentes**. Las corridas automatizadas (`config_mode = "perf-flags-noprof"`) inyectaron por línea de comandos 6 flags de rendimiento que **no están activos ni en `switch/gh3.toml` (`original-gh3.toml` de `a2d52a3`) ni en los valores por defecto en C++**. Al omitirse en los lanzamientos físicos (`physical-perf-baseline/launch.json` y `physical-perf-enabled/launch.json`), ambos builds (`a2d52a3` con movimiento apagado y `17d0faa` con Joy-Con activos) cayeron en el mismo cuello de botella GPU/cadencia preexistente.
+
+### Auditoría de equivalencia de condiciones
+
+| Condición | Automatizadas (`baseline-after-fused`, `motion-off-fused-retry`, `synthetic-fused-replay`) | Físicas (`physical-perf-baseline` `a2d52a3`, `physical-perf-enabled` `17d0faa`) | ¿Equivalente? |
+| --- | --- | --- | --- |
+| Escenario / canción / resolución | *Hit Me With Your Best Shot*, Easy, Backyard Bash, 1280×720 portátil | *Hit Me With Your Best Shot*, Career, Easy, Backyard Bash, 1280×720 portátil | Sí |
+| Frecuencias efectivas (`rex_perfil.log`) | `1020,0 / 460,8 / 1331,2 MHz`, `gh3_frame_vblanks_handheld=2` | `1020,0 / 460,8 / 1331,2 MHz` (50 muestras), `gh3_frame_vblanks_handheld=2` | Sí |
+| Trazas de movimiento | Apagadas (`baseline`/`motion-off`) o `input_guitar_alt_trace=true` (`synthetic-fused-replay`, 29,963 FPS) | Apagadas (`input_guitar_motion_physical_trace=false`, `input_guitar_alt_trace=false`) | Sí (no causan el bajón) |
+| Captura y telemetría | `swaps.bin` + `audio_probe` UDP + `pixelPeek=0` en canción | `swaps.bin` + `audio_probe` UDP (capturas fuera de la ventana 15–75 s) | Sí |
+| Cálculo de FPS | `swaps.bin`: `Status::kFresh` / duración (en 15–75 s exactos: `29,917` y `29,950` FPS) | `swaps.bin`: `Status::kFresh` / duración en 15–75 s (`22,817` y `23,817` FPS) | Sí (nota: `rex_perfil.log` cuenta *todos* los `Swap()` incluidos `no_resolve`, por eso marca ~28–29,5 FPS pese a 15–21 % de cuadros repetidos) |
+| `--gpu_specialize_texture_signs` | `true` → caché **`011F`** (`native-...-011F.cache`) | Omitido (default C++ **`false`**) → caché **`011B`** (`native-...-011B.cache`) | **No (causa principal GPU)** |
+| `--gh3_recovery_vblank_step` | `2` (`recovery: vblank_step=2`) | Omitido (default C++ **`0`**) (`recovery: vblank_step=0`) | **No (causa principal `no_resolve`)** |
+| `--gh3_recovery_worker_wait` / `--gh3_recovery_wake_one` | `true` / `true` | Omitidos (defaults C++ **`false`** / **`false`**) | **No** |
+| `--gh3_mixer_pcm_credits` / `--gh3_native_pipeline_prewarm_incremental` | `true` / `false` (142/142 pipelines al inicio) | Omitidos (defaults C++ **`false`** / **`true`**) | **No** |
+| `--log_flush_level` | `warn` (`--log_flush_interval=8`) | Omitido (`--log_flush_interval=8`) | No (menor) |
+
+### Evidencia cuantitativa (misma ventana 15–75 s de *Hit Me With Your Best Shot*, Backyard Bash)
+
+| Corrida | Build / Movimiento | Flags perf (`011F` + `recovery`) | `fresh_fps` (15–75 s) | `no_resolve` (%) | p50 / p95 / p99 (ms) | `fence_wait` mediano | `slow frames` (`wait_gpu` mediano) |
+| --- | --- | --- | ---: | ---: | --- | ---: | --- |
+| `baseline-after-fused` | `a2d52a3` / apagado | Sí | **29,917** | 0,28 % (5/1800) | 33,33 / 33,49 / 33,61 | **1,7 ms/s** | 2 (`0,0 ms`) |
+| `motion-off-fused-retry` | `17d0faa` / apagado | Sí | **29,950** | 0,17 % (3/1800) | 33,33 / 33,49 / 33,63 | **1,7 ms/s** | 2 (`0,0 ms`) |
+| `physical-perf-baseline` | `a2d52a3` / apagado | **No** | **22,817** | **12,5–21,2 %** | ~33,4 / **66,86 / 67,00** | **114–221 ms/s** | **275** (`35,8 ms`) |
+| `physical-perf-enabled` | `17d0faa` / Joy-Con L+R | **No** | **23,817** | **15,4–20,6 %** | ~33,4 / **66,83 / 67,04** | **105–222 ms/s** | **105** (`31,8 ms`) |
+
+- **Mecanismo confirmado:** Sin `--gpu_specialize_texture_signs=true` (caché `011B`), la GPU supera el presupuesto de 33,3 ms en Backyard Bash (`libnx` `fence_wait` sube 70×–130×, de `1,7 ms/s` a `105–222 ms/s`; `wait_gpu` mediano de `31,8–35,8 ms` en los cuadros lentos), reproduciendo el mismo A/B documentado previamente en `docs/sessions/2026-12-12-switch-perf-pass.md` (§3). Combinado con `gh3_recovery_vblank_step=0`, `worker_wait=false` y `wake_one=false`, esto dispara los swaps `no_resolve` / `stale_fb_held` del `0,2 %` al `15–21 %`, doblando el intervalo a `66,8 ms` y bajando `fresh_fps` a `22,8–23,8 FPS` en ambos NRO.
+- **Descarte de regresión por controles de movimiento:**
+  1. El baseline limpio `a2d52a3` (sin código de Fase 7.2 y con movimiento apagado) ya cae a `22,817 FPS` bajo los mismos flags físicos.
+  2. Bajo los mismos flags físicos, `17d0faa` con ambos Joy-Con activos obtiene `23,817 FPS` (+1,00 FPS sobre `a2d52a3`), con consumo de CPU idéntico en `Main XThread` (`31,2 %` vs `31,4 %`) y `GPU ring native` (`20,25 %` vs `19,85 %`), y el hilo auxiliar de sensores (`GuitarMotionWorker`, hilo extra sin nombre `prio=0x3B`) consume apenas **`0,1 %` de CPU**.
+  3. Con los 6 flags de rendimiento presentes (`perf-flags-noprof`), `17d0faa` iguala o supera a `a2d52a3` tanto apagado (`29,948` vs `29,930 FPS`) como con movimiento sintético dual + perfil guitarra (`29,963` vs `29,921 FPS`).
+  4. `git diff --stat a2d52a3..17d0faa` confirma cero cambios en el renderer, D1–D6, audio o CMake.
+- **Implicación preexistente fuera de esta fase:** `switch/gh3.toml` (el archivo distribuido junto al NRO en `2026.12.20.1`) no incluye las 6 claves validadas desde `2026-12-12-switch-perf-pass.md`, por lo que cualquier ejecución manual desde `gh3.toml` sin overrides CLI corre con `011B` y `recovery=false/0` en lugar del perfil stock 30 FPS validado por el harness automatizado. Para una futura verificación física en paridad con 30 FPS stock basta lanzar ambos NRO con las mismas 6 claves que usa `perf-flags-noprof` (sin modificar el renderer).
