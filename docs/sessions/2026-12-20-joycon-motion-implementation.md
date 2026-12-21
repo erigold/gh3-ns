@@ -268,3 +268,26 @@ En *Hit Me With Your Best Shot*, Carrera, Fácil, Backyard Bash, la señal music
 El tramo completo de notas, de 3,847 a 170,968 s, dio 29,924 FPS nuevos, p95/p99 de 33,486/33,608 ms y un intervalo máximo de 67,076 ms. Hubo cero underruns y cero cuadros PCM faltantes en 7 833 paquetes. La diferencia entre las capturas PCM de la línea base y la toma física se mantuvo en −3,125 ms en siete puntos de 15 a 150 s. El jugador confirmó fluidez, cero destellos negros o problemas de imagen y audio continuo y sincronizado.
 
 La prueba verifica el rendimiento esperado con el NRO iniciado normalmente y el TOML configurado, usando una caché previamente calentada. La carpeta temporal recibió una copia de la caché de pruebas y usó el directorio de datos de otra instalación privada durante la toma. Luego se devolvió ese directorio, se retiró el favorito temporal y se cotejaron por SHA-256 el TOML estable instalado y sys-clk stock. Evidencia en `out/phase72/t16c/physical-normal-6opts/` y `out/phase72/t16c/physical-normal-6opts-evidence/`, incluidas las métricas de ambos recortes.
+
+## Cierre aprobado de Fase 7.2 — 2026.12.21.1
+
+`69d4437` registra los seis valores aprobados como defaults de las CVar en Switch. La lectura de TOML, ambiente y CLI usa la precedencia existente. Las CVar compartidas conservan sus defaults anteriores en los demás destinos. Las dos plantillas vigentes son idénticas y contienen 25° y 30° de sensibilidad física con el movimiento opt-in. El NACP conserva `Guillerme Manhaes (original) / erigold (GH3-NS)` de `ad90152`.
+
+- **BUILD PASS.** NRO privado `0.5.0-69d4437`, 65 734 710 bytes, SHA-256 `cdc70107d79b70643365ddf0d8527a2b7cbca4c5e99371ada88fcbad76d976d7`. Enlace completo GCC ARM64 15.2.0 con los objetos guest de `a2d52a3` y las unidades recompiladas de entrada y defaults. NRO0/ASET y serie SDK verificados.
+- **HOST TEST PASS.** 366 pruebas del port, 58 Node y 8 Python del instalador. El ZIP limpio se generó con la ISO de prueba y se verificaron sus 663 entradas y CRC. El ZIP de actualización y el reemplazo manual instalaron el NRO verificado y conservaron el TOML antiguo byte por byte y la partida de prueba. La actualización por carpeta con el API real de Chrome sobre OPFS verificó fusión de claves ausentes, preservación de las seis preferencias explícitas e idempotencia. Se verificó el binario anterior tanto al descargarlo por la ruta de rollback como al restaurarlo en las copias de actualización.
+- **HARDWARE / REGRESSION PASS.** El NRO final se abrió con A desde hbmenu, sin argumentos, con un TOML que omite las seis claves y con movimiento apagado. Leyó la caché `011F`, precalentó 142/142 pipelines y registró `wake_one=true worker_wait=true vblank_step=2`. La misma canción, escenario y frecuencias de la comparación aprobada dieron 29,933 FPS de cuadros nuevos entre 15 y 75 s. El tramo completo de notas completó la canción («You Rock!») a 29,895 FPS, p95/p99 de 33,493/33,643 ms, cero intervalos de al menos 100 ms, cero underruns y cero cuadros PCM faltantes. La prueba complementa la partida con Joy-Con activos de la sección anterior con los mismos valores efectivos de rendimiento.
+- **Preferencias explícitas.** Con las seis opciones contrarias en el TOML, el arranque normal del NRO final usó caché `011B`, precalentamiento incremental y `wake_one=false worker_wait=false vblank_step=0`. El TOML conservó su hash durante cada arranque. La prueba de actualización de carpeta conservó también el umbral explícito de Star Power de 28° del archivo de prueba.
+
+### Caché fría a frecuencias stock
+
+Tres arranques normales partieron de 0 KiB de caché de shaders. `a2d52a3` recibió las seis claves del TOML. El NRO final las obtuvo de sus defaults y también usó `011F`. Menús e introducción conservaron las pausas de compilación del escenario. La mayor pausa previa al juego con 64 shaders y 51 pipelines fue 17,48 s en la línea base y 17,07/17,05 s en el candidato.
+
+| Corrida | FPS nuevos, 3,847–35 s | Intervalo máximo | Intervalos ≥100 ms |
+| --- | ---: | ---: | ---: |
+| `a2d52a3` fría | 29,211 | 416,788 ms | 2 |
+| `69d4437` fría | 28,665 | 500,248 ms | 3 |
+| `69d4437` fría, repetición | 29,114 | 500,244 ms | 2 |
+
+La repetición volvió a 30,000 FPS entre 15 y 35 s, igual que la línea base. Los intervalos largos en ambos NRO coincidieron con compilación de shaders y pipelines. En la repetición hubo un underrun antes de comenzar la canción, durante la carga, y cero cuadros PCM faltantes en el tramo jugado. El primer arranque frío puede presentar esos tirones. La verificación de lanzamiento normal de la partida completa corresponde a caché caliente.
+
+Evidencia privada en `out/phase72/t16c/release-2026.12.21.1/`. Tras la prueba se restituyeron los datos prestados y el NRO/TOML de la carpeta privada de ensayo. Se cotejaron de nuevo los hashes de la configuración estable y de sys-clk stock. **GO** para código y sitio estático con el NRO en distribución privada. El rollback conserva `a2d52a3`, su NRO verificado y el árbol del instalador `v2026.12.20.1`.
