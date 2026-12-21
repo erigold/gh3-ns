@@ -209,7 +209,7 @@ void CheckSensorRecovery() {
 
   auto bad = left_pose;
   bad.sampling_number = ++seq;
-  bad.acceleration = {};
+  bad.direction = {};
   assert(!left.Update(bad, now));
   assert(left.Ry(now) == kGuitarAltRestRy);
   assert(left.awaiting_neutral());
@@ -239,7 +239,7 @@ void CheckQuickPhysicalGestures() {
   }
   assert(left.calibrated() && right.calibrated());
 
-  // Fresh transport with a brief burst of bad gravity during the first lift.
+  // Fresh transport with a brief loss of fused orientation during the first lift.
   HidSixAxisSensorState bad{};
   bad.attributes = HidSixAxisSensorAttribute_IsConnected;
   for (int i = 0; i < 9; ++i) {
@@ -273,12 +273,44 @@ void CheckQuickPhysicalGestures() {
   assert(right.Whammy(now + 16'000'000) == 0);
 }
 
+void CheckAcceleratedStarPowerLift() {
+  PhysicalGuitarTilt left{{15.0, 25.0}, GuitarMotionAxis::kX, true, GuitarMotionGesture::kStarPower};
+  uint64_t seq = 0;
+  uint64_t now = 0;
+  const auto read = [&](double fused_deg, HidVector raw_gravity) {
+    now += 16'000'000;
+    auto sample = GuitarSyntheticSixAxisImu(DegToCarrier(fused_deg), ++seq, 16'000'000,
+                                             false, fused_deg);
+    sample.acceleration = raw_gravity;
+    left.Update(sample, now);
+    return left.Ry(now);
+  };
+  for (int tick = 0; tick < 20; ++tick) {
+    assert(read(0.0, {0.0f, 1.0f, 0.0f}) == kGuitarAltRestRy);
+  }
+  assert(left.calibrated());
+
+  // In-range magnitude with an apparent +155° lift while the Joy-Con stays neutral.
+  assert(read(0.0, {0.0f, -0.906f, -0.423f}) == kGuitarAltRestRy);
+  assert(read(35.0, {0.0f, -0.906f, -0.423f}) == kGuitarAltRestRy);
+  // The orientation crosses the threshold even when linear acceleration
+  // pushes the raw vector outside the usable gravity range.
+  assert(read(-24.0, {0.0f, 2.0f, 1.0f}) == kGuitarAltRestRy);
+  assert(read(-30.0, {0.0f, 2.0f, 1.0f}) == 32767);
+  assert(read(-34.0, {0.0f, 2.0f, 1.0f}) == 32767);
+  assert(read(-20.0, {0.0f, 2.0f, 1.0f}) == 32767);
+  assert(read(0.0, {0.0f, 1.0f, 0.0f}) == kGuitarAltRestRy);
+  assert(read(-35.0, {0.0f, 2.0f, 1.0f}) == 32767);
+  assert(left.Ry(now + kGuitarSensorMaxAgeNs + 1) == kGuitarAltRestRy);
+}
+
 }  // namespace
 
 int main() {
   CheckSyntheticGameplayInput();
   CheckSensorRecovery();
   CheckQuickPhysicalGestures();
+  CheckAcceleratedStarPowerLift();
   const auto legacy = GuitarSyntheticSixAxis(20480);
   assert(GuitarRyFromSyntheticSixAxis(legacy, {10.0, 55.0}) == 32767);
 }

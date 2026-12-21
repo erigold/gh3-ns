@@ -34,7 +34,7 @@ index 8e5d3cc3..799e2456 100644
  }
  
 diff --git a/include/rex/input/guitar_motion.h b/include/rex/input/guitar_motion.h
-index 8b5e779f..8b0857fd 100644
+index 8b5e779f..a3b72489 100644
 --- a/include/rex/input/guitar_motion.h
 +++ b/include/rex/input/guitar_motion.h
 @@ -10,11 +10,6 @@ extern "C" {
@@ -58,7 +58,7 @@ index 8b5e779f..8b0857fd 100644
  
  constexpr GuitarMotionMode SelectGuitarMotion(bool guitar, bool synthetic, bool physical) {
    if (!guitar || synthetic == physical) {
-@@ -54,4 +49,99 @@ inline int16_t GuitarRyFromSyntheticSixAxis(const HidSixAxisSensorState& sample,
+@@ -54,4 +49,112 @@ inline int16_t GuitarRyFromSyntheticSixAxis(const HidSixAxisSensorState& sample,
    return GuitarRyFromPitchDegrees(static_cast<double>(sample.angle.x) * 360.0, range);
  }
  
@@ -82,14 +82,15 @@ index 8b5e779f..8b0857fd 100644
 +}
 +
 +// Synthesizes a physically consistent HidSixAxisSensorState (1G rotated gravity
-+// vector, angular velocity in turns/s, angle in turns, monotonic sampling_number,
-+// delta_time and IsConnected) so synthetic inputs feed the exact same IMU
-+// pipeline as physical libnx SixAxis sensors.
++// vector, fused orientation, angular velocity in turns/s, angle in turns,
++// monotonic sampling_number, delta_time and IsConnected) for the shared IMU pipeline.
 +inline HidSixAxisSensorState GuitarSyntheticSixAxisImu(
 +    int16_t carrier, uint64_t sampling_number, uint64_t delta_time_ns,
 +    bool y_axis = false, float prev_angle_deg = 0.0f) {
 +  const float angle_deg = GuitarMotionCarrierToDegrees(carrier);
 +  const float rad = angle_deg * 0.01745329252f;
++  const float sin_angle = std::sin(rad);
++  const float cos_angle = std::cos(rad);
 +  const float turns = angle_deg / 360.0f;
 +  const uint64_t safe_dt = delta_time_ns >= 1'000'000ULL ? delta_time_ns : 1'000'000ULL;
 +  const float vel_turns_s =
@@ -97,16 +98,28 @@ index 8b5e779f..8b0857fd 100644
 +  HidSixAxisSensorState sample{};
 +  sample.delta_time = delta_time_ns;
 +  sample.sampling_number = sampling_number;
++  auto& direction = sample.direction.direction;
++  // Horizon represents sensor-space gravity in the negative third column.
 +  if (y_axis) {
 +    // PhysicalGuitarTilt(y_axis=true): u = a.z, v = a.x => atan2(v, u) = angle_deg.
-+    sample.acceleration.x = std::sin(rad);
-+    sample.acceleration.z = std::cos(rad);
++    sample.acceleration.x = sin_angle;
++    sample.acceleration.z = cos_angle;
++    direction[0][0] = cos_angle;
++    direction[0][2] = -sin_angle;
++    direction[1][1] = -1.0f;
++    direction[2][0] = -sin_angle;
++    direction[2][2] = -cos_angle;
 +    sample.angular_velocity.y = vel_turns_s;
 +    sample.angle.y = turns;
 +  } else {
 +    // PhysicalGuitarTilt(y_axis=false): u = a.y, v = a.z => atan2(v, u) = angle_deg.
-+    sample.acceleration.y = std::cos(rad);
-+    sample.acceleration.z = std::sin(rad);
++    sample.acceleration.y = cos_angle;
++    sample.acceleration.z = sin_angle;
++    direction[0][0] = 1.0f;
++    direction[1][1] = -sin_angle;
++    direction[1][2] = -cos_angle;
++    direction[2][1] = cos_angle;
++    direction[2][2] = -sin_angle;
 +    sample.angular_velocity.x = vel_turns_s;
 +    sample.angle.x = turns;
 +  }
@@ -159,13 +172,15 @@ index 8b5e779f..8b0857fd 100644
 +
  }  // namespace rex::input
 diff --git a/include/rex/input/switch/guitar_motion_sensor.h b/include/rex/input/switch/guitar_motion_sensor.h
-index cd83fca1..822f41cf 100644
+index cd83fca1..e83c355f 100644
 --- a/include/rex/input/switch/guitar_motion_sensor.h
 +++ b/include/rex/input/switch/guitar_motion_sensor.h
 @@ -6,12 +6,29 @@ namespace rex::input::nx {
  
  constexpr uint64_t kGuitarSensorMaxAgeNs = 100'000'000;
  
+-// Experimental tilt from the gravity vector. A fixed neutral attitude is
+-// learned from a quiet interval after each connection or loss of valid data.
 +enum class GuitarMotionGesture { kLegacyTilt, kStarPower, kWhammy };
 +
 +inline double GuitarGravityAngle(const HidVector& a, GuitarMotionAxis axis,
@@ -178,8 +193,8 @@ index cd83fca1..822f41cf 100644
 +  return std::atan2(v, u) * 57.29577951308232;
 +}
 +
- // Experimental tilt from the gravity vector. A fixed neutral attitude is
- // learned from a quiet interval after each connection or loss of valid data.
++// A fixed neutral attitude is learned during a quiet interval and recovered
++// after a connection or loss of valid data.
  class PhysicalGuitarTilt {
   public:
    PhysicalGuitarTilt(GuitarMotionRange range, bool y_axis, bool invert)
@@ -193,17 +208,23 @@ index cd83fca1..822f41cf 100644
  
    void Reset(bool keep_rest = false) {
      ClearPose();
-@@ -40,20 +57,26 @@ class PhysicalGuitarTilt {
+@@ -38,39 +55,73 @@ class PhysicalGuitarTilt {
+     sequence_ = sample.sampling_number;
+     latest_ns_ = now_ns;
  
-     const auto& a = sample.acceleration;
-     const double gravity = NormSquared(a);
+-    const auto& a = sample.acceleration;
+-    const double gravity = NormSquared(a);
 -    const double u = y_axis_ ? a.z : a.y;
 -    const double v = y_axis_ ? a.x : a.z;
 -    if (calibrated_ && now_ns - last_pose_ns_ > kGuitarSensorMaxAgeNs) {
++    const bool fused = gesture_ == GuitarMotionGesture::kStarPower;
++    const auto& m = sample.direction.direction;
++    const auto gravity_vector =
++        fused ? HidVector{-m[0][2], -m[1][2], -m[2][2]} : sample.acceleration;
++    const double gravity = NormSquared(gravity_vector);
 +    double plane_strength;
-+    const double angle = GuitarGravityAngle(a, axis_, plane_strength);
-+    // A fast lift can briefly spoil gravity before its first threshold
-+    // crossing. A latched gesture still requires neutral after any rejection.
++    const double angle = GuitarGravityAngle(gravity_vector, axis_, plane_strength);
++    // A latched gesture requires neutral after loss of orientation.
 +    const auto max_pose_age_ns = gesture_ == GuitarMotionGesture::kStarPower
 +                                     ? 250'000'000 : kGuitarSensorMaxAgeNs;
 +    if (calibrated_ && now_ns - last_pose_ns_ > max_pose_age_ns) {
@@ -223,14 +244,18 @@ index cd83fca1..822f41cf 100644
      last_pose_ns_ = now_ns;
 -    const double angle = std::atan2(v, u) * 57.29577951308232;
      if (!calibrated_) {
-       LearnRest(angle, gravity, NormSquared(sample.angular_velocity), now_ns);
+-      LearnRest(angle, gravity, NormSquared(sample.angular_velocity), now_ns);
++      LearnRest(angle, NormSquared(sample.acceleration), NormSquared(sample.angular_velocity),
++                now_ns);
        return true;
-@@ -62,15 +85,39 @@ class PhysicalGuitarTilt {
+     }
+     const double displacement = std::remainder(angle - rest_deg_, 360.0);
      if (awaiting_neutral_) {
        // A long gap in orientation requires a valid return to the established
        // rest. Returning directly in a raised pose cannot start a gesture.
 -      if (std::abs(displacement) <= 5.0 && IsQuiet(gravity, NormSquared(sample.angular_velocity))) {
-+      if (IsNeutral(displacement) && IsQuiet(gravity, NormSquared(sample.angular_velocity))) {
++      if (IsNeutral(displacement) &&
++          IsQuiet(NormSquared(sample.acceleration), NormSquared(sample.angular_velocity))) {
          awaiting_neutral_ = false;
        }
        ClearOutput();
@@ -268,7 +293,7 @@ index cd83fca1..822f41cf 100644
        ClearOutput();
        return true;
      }
-@@ -92,10 +139,18 @@ class PhysicalGuitarTilt {
+@@ -92,10 +143,18 @@ class PhysicalGuitarTilt {
    double rest_deg() const { return rest_deg_; }
    double pitch_deg() const { return filtered_deg_; }
    int16_t Ry(uint64_t now_ns) const {
@@ -288,7 +313,7 @@ index cd83fca1..822f41cf 100644
    static double NormSquared(const HidVector& v) {
      return double(v.x)*v.x + double(v.y)*v.y + double(v.z)*v.z;
    }
-@@ -104,6 +159,11 @@ class PhysicalGuitarTilt {
+@@ -104,6 +163,11 @@ class PhysicalGuitarTilt {
      return gravity >= 0.85 * 0.85 && gravity <= 1.15 * 1.15 && gyro <= 0.05 * 0.05;
    }
  
@@ -300,7 +325,7 @@ index cd83fca1..822f41cf 100644
    void ClearOutput() {
      filtered_deg_ = 0;
      full_excursion_ = false;
-@@ -118,7 +178,7 @@ class PhysicalGuitarTilt {
+@@ -118,7 +182,7 @@ class PhysicalGuitarTilt {
    }
  
    void LearnRest(double angle, double gravity, double gyro, uint64_t now_ns) {
@@ -309,7 +334,7 @@ index cd83fca1..822f41cf 100644
          !IsQuiet(gravity, gyro)) {
        rest_samples_ = 0;
        return;
-@@ -142,8 +202,9 @@ class PhysicalGuitarTilt {
+@@ -142,8 +206,9 @@ class PhysicalGuitarTilt {
    }
  
    GuitarMotionRange range_;
@@ -320,7 +345,7 @@ index cd83fca1..822f41cf 100644
    bool calibrated_ = false;
    bool have_sequence_ = false;
    bool have_rest_ = false;
-@@ -161,4 +222,37 @@ class PhysicalGuitarTilt {
+@@ -161,4 +226,37 @@ class PhysicalGuitarTilt {
    int16_t ry_ = kGuitarAltRestRy;
  };
  
@@ -600,7 +625,7 @@ index 172f356d..f2f80f1b 100644
          }
          input->AddDriver(std::move(switch_driver));
 diff --git a/src/input/switch/switch_input_driver.cpp b/src/input/switch/switch_input_driver.cpp
-index f4052585..a1d84cfd 100644
+index f4052585..90574450 100644
 --- a/src/input/switch/switch_input_driver.cpp
 +++ b/src/input/switch/switch_input_driver.cpp
 @@ -232,7 +232,7 @@ class SwitchInputDriver::GuitarMotionWorker {
@@ -612,7 +637,7 @@ index f4052585..a1d84cfd 100644
      if (device != last_device_) {
        last_device_ = device;
        ++source_epoch_;
-@@ -240,151 +240,169 @@ class SwitchInputDriver::GuitarMotionWorker {
+@@ -240,151 +240,177 @@ class SwitchInputDriver::GuitarMotionWorker {
      }
      const auto source = requested_.load();
      if (!source) {
@@ -704,6 +729,12 @@ index f4052585..a1d84cfd 100644
 +      if (R_SUCCEEDED(result)) {
 +        channel.handle = handles[side];
 +        result = hidStartSixAxisSensor(channel.handle);
++        if (R_SUCCEEDED(result) && !side && style == HidNpadStyleTag_NpadJoyDual) {
++          result = hidEnableSixAxisSensorFusion(channel.handle, true);
++          if (R_FAILED(result)) {
++            hidStopSixAxisSensor(channel.handle);
++          }
++        }
 +      }
 +      channel.open = R_SUCCEEDED(result);
 +      channel.opened_ns = Now();
@@ -738,11 +769,13 @@ index f4052585..a1d84cfd 100644
 +      const auto z = GuitarGravityAngle(a, GuitarMotionAxis::kZ, pz);
 +      REXLOG_INFO("guitar-sensor: side={} seq={} valid={} calibrated={} "
 +                  "angles_deg=({:.1f},{:.1f},{:.1f}) plane_g2=({:.2f},{:.2f},{:.2f}) "
-+                  "gyro_tps=({:.2f},{:.2f},{:.2f}) rest_deg={:.1f} relative_deg={:.1f} output={}",
++                  "gyro_tps=({:.2f},{:.2f},{:.2f}) rest_deg={:.1f} relative_deg={:.1f} "
++                  "output={} awaiting_neutral={}",
 +                  side ? "R" : "L", sample.sampling_number, valid, channel.tilt.calibrated(),
 +                  x, y, z, px, py, pz, gyro.x, gyro.y, gyro.z,
 +                  channel.tilt.rest_deg(), channel.tilt.pitch_deg(),
-+                  side ? channel.tilt.Whammy(sampled_at) : channel.tilt.Ry(sampled_at));
++                  side ? channel.tilt.Whammy(sampled_at) : channel.tilt.Ry(sampled_at),
++                  channel.tilt.awaiting_neutral());
      }
 -    handle = handles[pair && !options_.left_joycon ? 1 : 0];
 -    return hidStartSixAxisSensor(handle);
@@ -892,7 +925,7 @@ index f4052585..a1d84cfd 100644
    }
  
    GuitarMotionOptions options_;
-@@ -393,8 +411,10 @@ class SwitchInputDriver::GuitarMotionWorker {
+@@ -393,8 +419,10 @@ class SwitchInputDriver::GuitarMotionWorker {
    std::atomic<bool> stop_{false};
    std::atomic<uint64_t> requested_{0};
    std::atomic<uint64_t> publication_sequence_{0};
@@ -905,7 +938,7 @@ index f4052585..a1d84cfd 100644
    std::thread thread_;
  };
  
-@@ -402,13 +422,13 @@ void SwitchInputDriver::StartGuitarMotion(GuitarMotionOptions options) {
+@@ -402,13 +430,13 @@ void SwitchInputDriver::StartGuitarMotion(GuitarMotionOptions options) {
    guitar_motion_ = std::make_unique<GuitarMotionWorker>(options);
  }
  
@@ -922,7 +955,7 @@ index f4052585..a1d84cfd 100644
    }
    uint64_t source = 0;
    const auto slot_index = static_cast<uint64_t>(id) & 0xff;
-@@ -421,9 +441,10 @@ int16_t SwitchInputDriver::ReadGuitarMotion(DeviceId id) {
+@@ -421,9 +449,10 @@ int16_t SwitchInputDriver::ReadGuitarMotion(DeviceId id) {
        npad = HidNpadIdType_Handheld;
      }
      const auto styles = padIsNpadActive(&slot->pad, npad) ? hidGetNpadStyleSet(npad) : 0;
