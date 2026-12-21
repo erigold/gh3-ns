@@ -182,3 +182,14 @@ Los dos tramos completos de 167,121 s mantuvieron el audio sin underruns y el en
 Entre los segundos 3,847 y 100 de la misma canción y escenario, el modo sintético produjo 29,963 FPS de cuadros nuevos, p95 de 33,481 ms y p99 de 33,614 ms. La línea base en ese recorte dio 29,921 FPS, 33,487 ms y 33,628 ms. Ninguno tuvo intervalos de 100 ms o más. Evidencia en `out/phase72/t16c/synthetic-fused-replay/`.
 
 Tras la última toma se cotejaron por FTP el `gh3.toml` instalado y la configuración stock de sys-clk. Ambos SHA-256 coincidieron con los respaldos.
+
+## Comparación física a frecuencias stock
+
+Se comparó `a2d52a3` con movimiento apagado y `17d0faa` con los sensores de ambos Joy-Con activos. En ambos se usó el perfil guitarra, con las mismas opciones y trazas de entrada apagadas. El jugador repitió *Hit Me With Your Best Shot* en Carrera, Fácil, Backyard Bash, sin activar Star Power durante la medición. La línea base se reintentó tras una derrota al 36 %. Se compararon los segundos 15 a 75 desde la misma señal musical, dentro del juego en ambas tomas y antes de las pantallas de derrota y las exportaciones. El perfilador confirmó 1280×720 portátil y 1020,0 / 460,8 / 1331,2 MHz en las 50 muestras de ambas tomas.
+
+| Build | FPS nuevos | p95 / p99 | Intervalo máximo | Intervalos ≥100 ms |
+| --- | ---: | ---: | ---: | ---: |
+| `a2d52a3`, movimiento apagado | 22,817 | 66,857 / 66,995 ms | 67,796 ms | 0 |
+| `17d0faa`, Joy-Con activos | 23,817 | 66,833 / 67,040 ms | 91,409 ms | 0 |
+
+El jugador percibió bajones en ambos NRO y confirmó que no vio micropantallazos negros en el corregido. La prueba confirma cadencia comparable en ese tramo con los sensores físicos activos. El tiempo de cuadro máximo fue más alto en el candidato y el objetivo de 30 FPS sostenidos quedó por encima de las dos tomas manuales. El replay automatizado anterior usa su propio perfil de rendimiento y sirve como comparación con movimiento apagado. Evidencia en `out/phase72/t16c/physical-perf-baseline-evidence/` y `out/phase72/t16c/physical-perf-enabled-evidence/`. Las señales PCM para alinear el juego se conservan junto a los respectivos lanzamientos.
