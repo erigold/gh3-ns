@@ -468,7 +468,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="Try another native devkitA64 GCC version with an SDK containing no GCC LTO")
     parser.add_argument("--jobs", type=int, default=6)
     parser.add_argument("--nro-name", default="Guitar Hero III: Legends of Rock")
-    parser.add_argument("--nro-author", default="Guillerme Manhaes")
+    parser.add_argument(
+        "--nro-author", default=(ROOT / "cmake" / "nro-author.txt").read_text(encoding="utf-8").strip()
+    )
     parser.add_argument("--nro-version", default="")
     parser.add_argument("--compare-nro", type=Path, default=None, help="Optional reference NRO to diff sections against")
     parser.add_argument("--keep-workdir", action="store_true", help="Keep temporary build workspace after completion")

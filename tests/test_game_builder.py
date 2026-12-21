@@ -127,3 +127,12 @@ def test_guest_abi_header_exists_and_declares_minimal_contract():
     assert "PPCImageConfig" in text
     assert "PPCFuncMappings" in text
     assert "generated/" not in text
+
+
+def test_standalone_runtime_sdk_uses_official_nro_author(tmp_path: Path):
+    author = "Guillerme Manhaes (original) / erigold (GH3-NS)"
+    cmake = tmp_path / "CMakeLists.txt"
+    build_runtime_sdk.write_guest_build_cmake(cmake)
+
+    assert (ROOT / "cmake" / "nro-author.txt").read_text(encoding="utf-8").splitlines() == [author]
+    assert f'set(GH3_NRO_AUTHOR "{author}" CACHE STRING "NACP author")' in cmake.read_text(encoding="utf-8")
