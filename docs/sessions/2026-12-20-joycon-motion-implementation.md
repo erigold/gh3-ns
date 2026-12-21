@@ -228,4 +228,43 @@ El jugador percibió bajones en ambos NRO y confirmó que no vio micropantallazo
   2. Bajo los mismos flags físicos, `17d0faa` con ambos Joy-Con activos obtiene `23,817 FPS` (+1,00 FPS sobre `a2d52a3`), con consumo de CPU idéntico en `Main XThread` (`31,2 %` vs `31,4 %`) y `GPU ring native` (`20,25 %` vs `19,85 %`), y el hilo auxiliar de sensores (`GuitarMotionWorker`, hilo extra sin nombre `prio=0x3B`) consume apenas **`0,1 %` de CPU**.
   3. Con los 6 flags de rendimiento presentes (`perf-flags-noprof`), `17d0faa` iguala o supera a `a2d52a3` tanto apagado (`29,948` vs `29,930 FPS`) como con movimiento sintético dual + perfil guitarra (`29,963` vs `29,921 FPS`).
   4. `git diff --stat a2d52a3..17d0faa` confirma cero cambios en el renderer, D1–D6, audio o CMake.
-- **Implicación preexistente fuera de esta fase:** `switch/gh3.toml` (el archivo distribuido junto al NRO en `2026.12.20.1`) no incluye las 6 claves validadas desde `2026-12-12-switch-perf-pass.md`, por lo que cualquier ejecución manual desde `gh3.toml` sin overrides CLI corre con `011B` y `recovery=false/0` en lugar del perfil stock 30 FPS validado por el harness automatizado. Para una futura verificación física en paridad con 30 FPS stock basta lanzar ambos NRO con las mismas 6 claves que usa `perf-flags-noprof` (sin modificar el renderer).
+- **Implicación preexistente fuera de esta fase:** `switch/gh3.toml` y el TOML antiguo de la consola omiten las seis claves de `2026-12-12-switch-perf-pass.md`. Con esos archivos y sin overrides, el arranque usa la caché `011B` y `recovery=false/0`. Una comparación física con el perfil validado requiere las seis claves que usa `perf-flags-noprof`.
+
+## Revisión previa a integración
+
+La plantilla del instalador contiene las seis claves desde `6549270`. El manifiesto de `2026.12.20.1` referencia esa plantilla por SHA-256 y el paquete de instalación completa distribuye los valores de la columna derecha.
+
+| Clave | Default C++ | `switch/gh3.toml` | `release/gh3.toml` |
+| --- | --- | --- | --- |
+| `gpu_specialize_texture_signs` | `false` | Ausente | `true` |
+| `gh3_native_pipeline_prewarm_incremental` | `true` | Ausente | `false` |
+| `gh3_recovery_worker_wait` | `false` | Ausente | `true` |
+| `gh3_recovery_wake_one` | `false` | Ausente | `true` |
+| `gh3_recovery_vblank_step` | `0` | Ausente | `2` |
+| `gh3_mixer_pcm_credits` | `false` | Ausente | `true` |
+
+Ambos TOML fijan `gh3_frame_vblanks_handheld = 2` y `gh3_native_scene_scale = 1.0`. Sus defaults C++ son `1` y `1.0`, respectivamente.
+
+El actualizador directo por carpeta usa `mergeUpdateConfig` para agregar claves ausentes desde la plantilla verificada. El ZIP de actualización omite `gh3.toml`, por lo que una actualización manual conserva también las ausencias de un TOML antiguo. Pasaron las 58 pruebas del instalador. Además se comprobó con el TOML antiguo de esta consola que la fusión incorpora las seis claves, respeta las seis preferencias contrarias si están explícitas y devuelve el mismo archivo al volver a actualizar.
+
+### Propuesta para instalaciones y actualizaciones
+
+Alinear `switch/gh3.toml` con el bloque ya publicado en `release/gh3.toml`. Para cubrir también el ZIP y el reemplazo manual del NRO, aplicar los mismos valores como defaults efectivos de GH3 únicamente en Switch. El inicio de la aplicación ya distingue el origen de cada CVar con `GetFlagSource`. Una aplicación de defaults después de cargar TOML y antes de inicializar la presentación debe limitarse a valores de origen `kDefault`, conservar la precedencia de TOML, ambiente y CLI, y mantener los defaults efectivos de cara al serializador. Puede alojarse en el arranque de `Gh3App` con un guard de Switch. El arranque debe dejar el TOML en disco intacto. Para garantizar 30 FPS con un TOML ausente, la misma regla debe contemplar `gh3_frame_vblanks_handheld = 2`. Con ambas plantillas vigentes, esa clave ya viene explícita.
+
+El instalador puede conservar el esquema actual y su fusión de ausencias. La propuesta queda para revisión separada de Fase 7.2 con pruebas de un TOML antiguo sin las seis claves, uno con valores explícitos opuestos y un arranque en otra plataforma.
+
+### Partida física con arranque normal y las seis claves
+
+El NRO de `17d0faa` se abrió pulsando A en hbmenu en Application Mode, con el TOML del instalador como plantilla en una copia privada. Las seis claves, el opt-in de ambos Joy-Con y la telemetría salieron del TOML. La prueba usó caché caliente y trazas de entrada apagadas. El log registró la caché `011F`, precalentamiento de 142/142 pipelines, `wake_one=true`, `worker_wait=true`, `vblank_step=2` y salida portátil a 1280×720/30 FPS. Durante el juego las frecuencias fueron 1020,0 / 460,8 / 1331,2 MHz.
+
+En *Hit Me With Your Best Shot*, Carrera, Fácil, Backyard Bash, la señal musical permitió comparar los mismos segundos 15–75 que las corridas anteriores.
+
+| Build y entrada | FPS nuevos | p95 / p99 | Swaps sin cuadro nuevo | Intervalos ≥100 ms |
+| --- | ---: | ---: | ---: | ---: |
+| `a2d52a3`, T16C, seis claves | 29,917 | 33,483 / 33,605 ms | 5 de 1 800 | 0 |
+| `17d0faa`, movimiento apagado, seis claves | 29,950 | 33,485 / 33,625 ms | 3 de 1 800 | 0 |
+| `17d0faa`, Joy-Con físicos activos, seis claves desde TOML | 29,950 | 33,464 / 33,572 ms | 3 de 1 800 | 0 |
+
+El tramo completo de notas, de 3,847 a 170,968 s, dio 29,924 FPS nuevos, p95/p99 de 33,486/33,608 ms y un intervalo máximo de 67,076 ms. Hubo cero underruns y cero cuadros PCM faltantes en 7 833 paquetes. La diferencia entre las capturas PCM de la línea base y la toma física se mantuvo en −3,125 ms en siete puntos de 15 a 150 s. El jugador confirmó fluidez, cero destellos negros o problemas de imagen y audio continuo y sincronizado.
+
+La prueba verifica el rendimiento esperado con el NRO iniciado normalmente y el TOML configurado, usando una caché previamente calentada. La carpeta temporal recibió una copia de la caché de pruebas y usó el directorio de datos de otra instalación privada durante la toma. Luego se devolvió ese directorio, se retiró el favorito temporal y se cotejaron por SHA-256 el TOML estable instalado y sys-clk stock. Evidencia en `out/phase72/t16c/physical-normal-6opts/` y `out/phase72/t16c/physical-normal-6opts-evidence/`, incluidas las métricas de ambos recortes.
