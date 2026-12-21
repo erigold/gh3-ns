@@ -80,5 +80,12 @@ gh3_guest_waits_stats = false
 # (src/switch_apm.h).
 gh3_switch_gpu_boost = true
 
+# Detached Joy-Con motion is opt-in. Angles are relative to the calibrated rest pose.
+# Uncomment both flags to enable it. Restart GH3 after changing the settings.
+# input_guitar_alt = true
+# input_guitar_motion_physical = true
+input_guitar_motion_physical_star_power_deg = 25.0
+input_guitar_motion_physical_whammy_full_deg = 30.0
+
 # The log goes to logs/ next to the NRO.
 log_level = "info"

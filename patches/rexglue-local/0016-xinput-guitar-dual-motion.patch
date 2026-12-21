@@ -159,7 +159,7 @@ index 8b5e779f..8b0857fd 100644
 +
  }  // namespace rex::input
 diff --git a/include/rex/input/switch/guitar_motion_sensor.h b/include/rex/input/switch/guitar_motion_sensor.h
-index cd83fca1..37302b83 100644
+index cd83fca1..822f41cf 100644
 --- a/include/rex/input/switch/guitar_motion_sensor.h
 +++ b/include/rex/input/switch/guitar_motion_sensor.h
 @@ -6,12 +6,29 @@ namespace rex::input::nx {
@@ -193,15 +193,20 @@ index cd83fca1..37302b83 100644
  
    void Reset(bool keep_rest = false) {
      ClearPose();
-@@ -40,20 +57,22 @@ class PhysicalGuitarTilt {
+@@ -40,20 +57,26 @@ class PhysicalGuitarTilt {
  
      const auto& a = sample.acceleration;
      const double gravity = NormSquared(a);
 -    const double u = y_axis_ ? a.z : a.y;
 -    const double v = y_axis_ ? a.x : a.z;
+-    if (calibrated_ && now_ns - last_pose_ns_ > kGuitarSensorMaxAgeNs) {
 +    double plane_strength;
 +    const double angle = GuitarGravityAngle(a, axis_, plane_strength);
-     if (calibrated_ && now_ns - last_pose_ns_ > kGuitarSensorMaxAgeNs) {
++    // A fast lift can briefly spoil gravity before its first threshold
++    // crossing. A latched gesture still requires neutral after any rejection.
++    const auto max_pose_age_ns = gesture_ == GuitarMotionGesture::kStarPower
++                                     ? 250'000'000 : kGuitarSensorMaxAgeNs;
++    if (calibrated_ && now_ns - last_pose_ns_ > max_pose_age_ns) {
        awaiting_neutral_ = true;
      }
 -    if (!(gravity >= 0.75 * 0.75 && gravity <= 1.25 * 1.25) || u*u + v*v < 0.09) {
@@ -220,7 +225,7 @@ index cd83fca1..37302b83 100644
      if (!calibrated_) {
        LearnRest(angle, gravity, NormSquared(sample.angular_velocity), now_ns);
        return true;
-@@ -62,15 +81,39 @@ class PhysicalGuitarTilt {
+@@ -62,15 +85,39 @@ class PhysicalGuitarTilt {
      if (awaiting_neutral_) {
        // A long gap in orientation requires a valid return to the established
        // rest. Returning directly in a raised pose cannot start a gesture.
@@ -263,7 +268,7 @@ index cd83fca1..37302b83 100644
        ClearOutput();
        return true;
      }
-@@ -92,10 +135,18 @@ class PhysicalGuitarTilt {
+@@ -92,10 +139,18 @@ class PhysicalGuitarTilt {
    double rest_deg() const { return rest_deg_; }
    double pitch_deg() const { return filtered_deg_; }
    int16_t Ry(uint64_t now_ns) const {
@@ -283,7 +288,7 @@ index cd83fca1..37302b83 100644
    static double NormSquared(const HidVector& v) {
      return double(v.x)*v.x + double(v.y)*v.y + double(v.z)*v.z;
    }
-@@ -104,6 +155,11 @@ class PhysicalGuitarTilt {
+@@ -104,6 +159,11 @@ class PhysicalGuitarTilt {
      return gravity >= 0.85 * 0.85 && gravity <= 1.15 * 1.15 && gyro <= 0.05 * 0.05;
    }
  
@@ -295,7 +300,7 @@ index cd83fca1..37302b83 100644
    void ClearOutput() {
      filtered_deg_ = 0;
      full_excursion_ = false;
-@@ -118,7 +174,7 @@ class PhysicalGuitarTilt {
+@@ -118,7 +178,7 @@ class PhysicalGuitarTilt {
    }
  
    void LearnRest(double angle, double gravity, double gyro, uint64_t now_ns) {
@@ -304,7 +309,7 @@ index cd83fca1..37302b83 100644
          !IsQuiet(gravity, gyro)) {
        rest_samples_ = 0;
        return;
-@@ -142,8 +198,9 @@ class PhysicalGuitarTilt {
+@@ -142,8 +202,9 @@ class PhysicalGuitarTilt {
    }
  
    GuitarMotionRange range_;
@@ -315,7 +320,7 @@ index cd83fca1..37302b83 100644
    bool calibrated_ = false;
    bool have_sequence_ = false;
    bool have_rest_ = false;
-@@ -161,4 +218,37 @@ class PhysicalGuitarTilt {
+@@ -161,4 +222,37 @@ class PhysicalGuitarTilt {
    int16_t ry_ = kGuitarAltRestRy;
  };
  
@@ -390,7 +395,7 @@ index 81b5839e..4ae0c7e6 100644
    void EnumerateDevices(std::vector<DeviceInfo>& out) override;
    X_RESULT GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) override;
 diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
-index 172f356d..2ed51db0 100644
+index 172f356d..f2f80f1b 100644
 --- a/src/input/input_system.cpp
 +++ b/src/input/input_system.cpp
 @@ -21,9 +21,14 @@
@@ -408,7 +413,7 @@ index 172f356d..2ed51db0 100644
  #else
  #include <rex/input/sdl/sdl_input_driver.h>
  #endif
-@@ -41,22 +46,41 @@ REXCVAR_DEFINE_BOOL(input_guitar_alt_trace, false, "Input",
+@@ -41,22 +46,49 @@ REXCVAR_DEFINE_BOOL(input_guitar_alt_trace, false, "Input",
  REXCVAR_DEFINE_BOOL(input_guitar_motion_synthetic, false, "Input",
                     "Use right-stick Y as a synthetic SixAxis pose for guitar tests")
      .lifecycle(rex::cvar::Lifecycle::kInitOnly);
@@ -440,24 +445,32 @@ index 172f356d..2ed51db0 100644
 +                   "Invert physical Whammy direction for detached Joy-Con R")
 +    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 +REXCVAR_DEFINE_DOUBLE(input_guitar_motion_star_power_deg, 45.0, "Input",
-+                     "Positive detached Joy-Con L tilt for Star Power")
++                     "Positive synthetic left tilt for Star Power")
 +    .range(10.0, 90.0)
      .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 -REXCVAR_DEFINE_BOOL(input_guitar_motion_physical_invert, false, "Input",
 -                   "Invert the reported physical tilt angle (activation uses either direction)")
-+REXCVAR_DEFINE_DOUBLE(input_guitar_motion_whammy_dead_deg, 10.0, "Input",
-+                     "Detached Joy-Con R Whammy dead zone")
-+    .range(0.0, 30.0)
++REXCVAR_DEFINE_DOUBLE(input_guitar_motion_physical_star_power_deg, 25.0, "Input",
++                     "Positive detached Joy-Con L tilt for Star Power")
++    .range(10.0, 90.0)
      .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 -REXCVAR_DEFINE_BOOL(input_guitar_motion_physical_left, false, "Input",
 -                   "Read the left sensor for a detached Joy-Con pair")
++REXCVAR_DEFINE_DOUBLE(input_guitar_motion_whammy_dead_deg, 10.0, "Input",
++                     "Detached Joy-Con R Whammy dead zone")
++    .range(0.0, 30.0)
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 +REXCVAR_DEFINE_DOUBLE(input_guitar_motion_whammy_full_deg, 50.0, "Input",
-+                     "Detached Joy-Con R angle for full Whammy")
++                     "Synthetic right angle for full Whammy")
 +    .range(35.0, 90.0)
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_DOUBLE(input_guitar_motion_physical_whammy_full_deg, 30.0, "Input",
++                     "Detached Joy-Con R angle for full Whammy")
++    .range(20.0, 90.0)
      .lifecycle(rex::cvar::Lifecycle::kInitOnly);
  REXCVAR_DEFINE_BOOL(input_guitar_motion_physical_trace, false, "Input",
                     "Log physical guitar sensor state and sampling cost")
-@@ -91,11 +115,33 @@ bool GuitarAltEnabled(uint32_t user_index) {
+@@ -91,11 +123,33 @@ bool GuitarAltEnabled(uint32_t user_index) {
    return UseGuitarAlt(REXCVAR_GET(input_guitar_alt), user_index);
  }
  
@@ -492,7 +505,7 @@ index 172f356d..2ed51db0 100644
  int16_t SyntheticGuitarRy(int16_t carrier, bool trace) {
    const auto sample = GuitarSyntheticSixAxis(carrier);
    const int16_t ry = GuitarRyFromSyntheticSixAxis(sample, {
-@@ -110,6 +156,33 @@ int16_t SyntheticGuitarRy(int16_t carrier, bool trace) {
+@@ -110,6 +164,33 @@ int16_t SyntheticGuitarRy(int16_t carrier, bool trace) {
    return ry;
  }
  
@@ -526,7 +539,7 @@ index 172f356d..2ed51db0 100644
  void TraceGuitarAlt(uint32_t user_index, const X_INPUT_STATE* state) {
    if (!REXCVAR_GET(input_guitar_alt_trace)) {
      return;
-@@ -369,17 +442,18 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+@@ -369,17 +450,18 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
    }
  
  #if REX_PLATFORM_SWITCH
@@ -554,7 +567,7 @@ index 172f356d..2ed51db0 100644
      }
      if (out_state || !any) {
        TraceGuitarAlt(user_index, any ? &merged : nullptr);
-@@ -483,9 +557,8 @@ std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
+@@ -483,21 +565,26 @@ std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
        auto switch_driver = std::make_unique<nx::SwitchInputDriver>(nullptr, 0);
        if (switch_driver->Setup() == X_STATUS_SUCCESS) {
          const bool guitar = GuitarAltEnabled(0);
@@ -566,13 +579,18 @@ index 172f356d..2ed51db0 100644
          }
          if (ConfiguredGuitarMotion(guitar) == GuitarMotionMode::kPhysical) {
            const auto source = REXCVAR_GET(input_guitar_motion_physical_source);
-@@ -495,9 +568,12 @@ std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
++          const double whammy_full = REXCVAR_GET(input_guitar_motion_physical_whammy_full_deg);
++          const double whammy_dead =
++              std::min<double>(REXCVAR_GET(input_guitar_motion_whammy_dead_deg), whammy_full - 5.0);
+           using Source = nx::GuitarMotionSource;
+           switch_driver->StartGuitarMotion({
+               source == "handheld" ? Source::kHandheld :
                source == "player" ? Source::kPlayer : Source::kAuto,
                REXCVAR_GET(input_guitar_motion_start_deg),
                REXCVAR_GET(input_guitar_motion_full_deg),
 -              REXCVAR_GET(input_guitar_motion_physical_axis) == "y",
-+              REXCVAR_GET(input_guitar_motion_star_power_deg),
-+              WhammyRange(),
++              REXCVAR_GET(input_guitar_motion_physical_star_power_deg),
++              {whammy_dead, whammy_full},
 +              MotionAxis(REXCVAR_GET(input_guitar_motion_physical_axis)),
 +              MotionAxis(REXCVAR_GET(input_guitar_motion_physical_right_axis)),
                REXCVAR_GET(input_guitar_motion_physical_invert),

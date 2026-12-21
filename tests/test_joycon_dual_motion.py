@@ -226,11 +226,59 @@ void CheckSensorRecovery() {
   assert(left.Ry(now) == kGuitarAltRestRy);
 }
 
+void CheckQuickPhysicalGestures() {
+  PhysicalGuitarTilt left{{15.0, 25.0}, GuitarMotionAxis::kX, true, GuitarMotionGesture::kStarPower};
+  PhysicalGuitarTilt right{{10.0, 30.0}, GuitarMotionAxis::kY, true, GuitarMotionGesture::kWhammy};
+  uint64_t now = 0;
+  uint64_t seq = 0;
+  for (int i = 0; i < 20; ++i) {
+    now += 16'000'000;
+    ++seq;
+    left.Update(GuitarSyntheticSixAxisImu(0, seq, 16'000'000), now);
+    right.Update(GuitarSyntheticSixAxisImu(0, seq, 16'000'000, true), now);
+  }
+  assert(left.calibrated() && right.calibrated());
+
+  // Fresh transport with a brief burst of bad gravity during the first lift.
+  HidSixAxisSensorState bad{};
+  bad.attributes = HidSixAxisSensorAttribute_IsConnected;
+  for (int i = 0; i < 9; ++i) {
+    now += 16'000'000;
+    bad.sampling_number = ++seq;
+    assert(!left.Update(bad, now));
+    assert(left.Ry(now) == kGuitarAltRestRy);
+  }
+  now += 16'000'000;
+  assert(left.Update(GuitarSyntheticSixAxisImu(DegToCarrier(-24), ++seq, 16'000'000), now));
+  assert(left.Ry(now) == kGuitarAltRestRy);
+  now += 16'000'000;
+  assert(left.Update(GuitarSyntheticSixAxisImu(DegToCarrier(-26), ++seq, 16'000'000), now));
+  assert(left.Ry(now) == 32767);
+  bad.sampling_number = ++seq;
+  assert(!left.Update(bad, now + 16'000'000));
+  assert(left.awaiting_neutral());
+  assert(left.Ry(now + 16'000'000) == kGuitarAltRestRy);
+  left.Update(GuitarSyntheticSixAxisImu(DegToCarrier(-26), ++seq, 16'000'000), now + 32'000'000);
+  assert(left.Ry(now + 32'000'000) == kGuitarAltRestRy);
+
+  // At 30 degrees of full travel, the wrist gives full carrier after
+  // settling and returns to zero immediately at neutral.
+  now = right.last_sample_ns();
+  for (int i = 0; i < 10; ++i) {
+    now += 16'000'000;
+    right.Update(GuitarSyntheticSixAxisImu(DegToCarrier(-31), ++seq, 16'000'000, true), now);
+  }
+  assert(right.Whammy(now) == 32767);
+  right.Update(GuitarSyntheticSixAxisImu(0, ++seq, 16'000'000, true), now + 16'000'000);
+  assert(right.Whammy(now + 16'000'000) == 0);
+}
+
 }  // namespace
 
 int main() {
   CheckSyntheticGameplayInput();
   CheckSensorRecovery();
+  CheckQuickPhysicalGestures();
   const auto legacy = GuitarSyntheticSixAxis(20480);
   assert(GuitarRyFromSyntheticSixAxis(legacy, {10.0, 55.0}) == 32767);
 }
