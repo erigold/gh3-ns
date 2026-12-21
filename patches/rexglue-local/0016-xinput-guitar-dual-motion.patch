@@ -552,7 +552,7 @@ index 172f356d..dde7378d 100644
          }
          input->AddDriver(std::move(switch_driver));
 diff --git a/src/input/switch/switch_input_driver.cpp b/src/input/switch/switch_input_driver.cpp
-index f4052585..b808d688 100644
+index f4052585..330695d9 100644
 --- a/src/input/switch/switch_input_driver.cpp
 +++ b/src/input/switch/switch_input_driver.cpp
 @@ -232,7 +232,7 @@ class SwitchInputDriver::GuitarMotionWorker {
@@ -872,3 +872,16 @@ index f4052585..b808d688 100644
    }
    uint64_t source = 0;
    const auto slot_index = static_cast<uint64_t>(id) & 0xff;
+@@ -421,9 +439,10 @@ int16_t SwitchInputDriver::ReadGuitarMotion(DeviceId id) {
+       npad = HidNpadIdType_Handheld;
+     }
+     const auto styles = padIsNpadActive(&slot->pad, npad) ? hidGetNpadStyleSet(npad) : 0;
++    // If Horizon changes a detached pair into a single Joy-Con layout, release
++    // motion rather than treating the remaining controller as legacy tilt.
+     constexpr HidNpadStyleTag supported[] = {
+-        HidNpadStyleTag_NpadHandheld, HidNpadStyleTag_NpadFullKey, HidNpadStyleTag_NpadJoyDual,
+-        HidNpadStyleTag_NpadJoyLeft, HidNpadStyleTag_NpadJoyRight};
++        HidNpadStyleTag_NpadHandheld, HidNpadStyleTag_NpadFullKey, HidNpadStyleTag_NpadJoyDual};
+     for (const auto style : supported) {
+       if (styles & style) {
+         source = (static_cast<uint64_t>(id) >> 32) << 16 |
