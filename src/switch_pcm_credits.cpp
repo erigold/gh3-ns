@@ -5,7 +5,7 @@
 #include <rex/cvar.h>
 #include <rex/logging.h>
 
-REXCVAR_DEFINE_BOOL(gh3_mixer_pcm_credits, false, "GH3",
+REXCVAR_DEFINE_BOOL(gh3_mixer_pcm_credits, true, "GH3",
     "Posse versionada do anel PCM do mixer Xenon")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 

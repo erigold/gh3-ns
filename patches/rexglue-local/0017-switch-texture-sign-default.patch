@@ -1,0 +1,18 @@
+diff --git a/src/graphics/pipeline/shader/spirv_translator.cpp b/src/graphics/pipeline/shader/spirv_translator.cpp
+index 983d0bed..092e94f6 100644
+--- a/src/graphics/pipeline/shader/spirv_translator.cpp
++++ b/src/graphics/pipeline/shader/spirv_translator.cpp
+@@ -32,7 +32,12 @@ REXCVAR_DEFINE_BOOL(gpu_implicit_lod_sampling, false, "GPU",
+                     "bias instead of explicit gradients scaled by the fetch constant LOD bias")
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+ 
+-REXCVAR_DEFINE_BOOL(gpu_specialize_texture_signs, false, "GPU",
++#ifdef __SWITCH__
++static constexpr bool kDefaultTextureSignSpecialization = true;
++#else
++static constexpr bool kDefaultTextureSignSpecialization = false;
++#endif
++REXCVAR_DEFINE_BOOL(gpu_specialize_texture_signs, kDefaultTextureSignSpecialization, "GPU",
+                     "Compile each pipeline for the signedness and gamma of the textures bound "
+                     "when it is created, instead of selecting them at run time in every fetch")
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);

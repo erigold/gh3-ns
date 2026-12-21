@@ -73,6 +73,17 @@ gh3_native_spirv_opt = true
 gh3_native_shader_simplify = true
 # Compila no primeiro uso para desenhar a pista e as notas desde o início, mesmo com cache vazio.
 gh3_native_async_pipelines = false
+# Pré-aquecimento completo dos pipelines em cache no arranque (evita compilações tardias em jogo).
+gh3_native_pipeline_prewarm_incremental = false
+# Especializa o sinal de amostragem de texturas no tradutor SPIR-V (reduz custo dos shaders na GPU).
+gpu_specialize_texture_signs = true
+# Sincronização dos workers de jobs do guest e fila de comandos no Switch (PERF PASS).
+gh3_recovery_worker_wait = true
+gh3_recovery_wake_one = true
+# Alinha o passo de vblank do motor convidado (sub_822BF0F8) ao ritmo de 30 FPS (2 vblanks).
+gh3_recovery_vblank_step = 2
+# Posse versionada do anel PCM do mixer Xenon (evita contenção e descompasso de áudio).
+gh3_mixer_pcm_credits = true
 # Loga a contagem de cedências a cada 4096. Diagnóstico.
 gh3_guest_waits_stats = false
 

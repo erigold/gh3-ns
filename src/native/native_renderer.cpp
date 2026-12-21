@@ -232,7 +232,12 @@ REXCVAR_DEFINE_BOOL(gh3_native_pipeline_prewarm, true, "GH3",
                     "Guarda as chaves dos pipelines usados (com o microcodigo dos shaders) ao lado "
                     "do cache do driver e recria esses pipelines na inicializacao, antes do jogo: "
                     "o primeiro uso na gameplay nao espera a compilacao (F2.5 do plano de 60 FPS)");
-REXCVAR_DEFINE_BOOL(gh3_native_pipeline_prewarm_incremental, true, "GH3",
+#ifdef __SWITCH__
+static constexpr bool kDefaultIncrementalPrewarm = false;
+#else
+static constexpr bool kDefaultIncrementalPrewarm = true;
+#endif
+REXCVAR_DEFINE_BOOL(gh3_native_pipeline_prewarm_incremental, kDefaultIncrementalPrewarm, "GH3",
                     "Recria os pipelines do prewarm espalhados pelos primeiros quadros, com "
                     "orcamento por quadro e o driver compilando no worker, em vez de segurar a "
                     "inicializacao inteira (F2.5 do plano de 60 FPS; false volta ao modo antigo)");

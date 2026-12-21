@@ -6,9 +6,9 @@ extern "C" {
 #include <switch/kernel/svc.h>
 }
 
-REXCVAR_DEFINE_BOOL(gh3_recovery_worker_wait, false, "GH3",
+REXCVAR_DEFINE_BOOL(gh3_recovery_worker_wait, true, "GH3",
                     "Espera dos workers quando as listas da fila estão vazias");
-REXCVAR_DEFINE_UINT32(gh3_recovery_vblank_step, 0, "GH3",
+REXCVAR_DEFINE_UINT32(gh3_recovery_vblank_step, 2, "GH3",
                       "Sobrescreve game_lock_framerate (1 -> N, 0 = original) em sub_822BF0F8");
 REXCVAR_DEFINE_BOOL(gh3_recovery_defer_idle_pump, false, "GH3",
                     "Executa sub_822CA1B8 depois de vblank_gate (antes da espera de generation)");

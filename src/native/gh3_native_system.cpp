@@ -103,7 +103,12 @@ extern "C" void RexGmSetReadOnlyMapped(bool enabled);
 extern "C" void RexSwitchPerfCount(unsigned id);
 #endif
 
-REXCVAR_DEFINE_BOOL(gh3_recovery_wake_one, false, "GH3",
+#ifdef __SWITCH__
+static constexpr bool kDefaultRecoveryWakeOne = true;
+#else
+static constexpr bool kDefaultRecoveryWakeOne = false;
+#endif
+REXCVAR_DEFINE_BOOL(gh3_recovery_wake_one, kDefaultRecoveryWakeOne, "GH3",
                     "Despertar individual na seção crítica da fila");
 extern "C" bool Gh3RecoveryWakeOne() { return REXCVAR_GET(gh3_recovery_wake_one); }
 
