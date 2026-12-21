@@ -1,7 +1,9 @@
 # GH3 Switch — Fase 7.2 de Joy-Con Motion Controls
 
-- Rama `feature/joycon-motion`, implementación `6b413bb` y retorno a neutral al perder el estilo emparejado en `5feca2c`, sobre la investigación `d068e22` y la PoC `2d95ba4`. Baseline de consola `a2d52a3`.
-- NRO privado en `out/phase72/build/joycon-motion-final/gh3-joycon-motion-final.nro`. SHA-256 `0ed925fd82be87cc99c9ec8cae003986e4e396ed16cad1a14445cd20171fe9e4`, 65 726 518 bytes.
+- Rama `feature/joycon-motion`, implementación `6b413bb`, retorno a neutral al perder el estilo emparejado en `5feca2c` calibración física en `a951e37` y sensibilidad configurable en `e5d2b69`, sobre la investigación `d068e22` y la PoC `2d95ba4`. Baseline de consola `a2d52a3`.
+- NRO ajustable `e5d2b69` en `out/phase72/build/joycon-motion-25-30/gh3-joycon-motion-25-30.nro`. SHA-256 `d9bdf7eec304467033798ecb34936cc46746f50eb1008536c5277b00119f82ce`, 65 726 518 bytes.
+- NRO privado de calibración física `a951e37` en `out/phase72/build/joycon-motion-physical/gh3-joycon-motion-physical.nro`. SHA-256 `fa6fd174b0ca3bc1438187c571abcfbbe6ac8df6a55f530b6e705efe810d307d`, 65 726 518 bytes.
+- Las corridas sintéticas y de regresión previas usaron el NRO de `5feca2c`. SHA-256 `0ed925fd82be87cc99c9ec8cae003986e4e396ed16cad1a14445cd20171fe9e4`.
 - Baseline archivado SHA-256 `2eefc6099493c88182e77ff4fb2f1a5a4a2582f592d14b6420600233da521c4a`. Configuración estable leída por FTP y respaldada en `out/phase72/t16c/preflight/original-gh3.toml`, SHA-256 `9f0a10e6101b339eff32499c2eeb213b61dfdbe94da25999a4edf074eae422e8`.
 
 ## Controles y opciones
@@ -15,11 +17,11 @@ El perfil guitarra se activa con `--input_guitar_alt=true`. Seleccionar un prove
 | Simulación histórica en stick derecho Y | `--input_guitar_motion_synthetic=true` |
 
 - El sintético reutiliza `SyntheticDualJoyConSource`. `setStick LEFT <giro derecho> <inclinación izquierda>` alimenta los mismos procesadores calibrados del worker físico.
-- Star Power entra desde `input_guitar_motion_star_power_deg=45` en dirección positiva. La salida queda alta durante la excursión positiva hasta volver a la zona neutral de ±5°. El guest mantiene su confirmación de tres lecturas consecutivas y su rearme tras 30 lecturas inactivas.
+- Star Power entra desde `input_guitar_motion_star_power_deg=45` en dirección positiva. La salida queda alta durante la excursión positiva hasta volver a la zona neutral de ±5° en simulación y ±15° con el par físico al umbral inicial. El guest mantiene su confirmación de tres lecturas consecutivas y su rearme tras 30 lecturas inactivas.
 - El Whammy por muñeca es proporcional desde `input_guitar_motion_whammy_dead_deg=10` hasta `input_guitar_motion_whammy_full_deg=50`. Se combina por máximo con el stick derecho antes de la conversión del eje. Minus conserva el mapeo a Back.
 - En `NpadJoyDual` cada sensor tiene su propio handle, referencia de reposo y control de frescura. Una desconexión libera su contribución y conserva la referencia para recalibrar al regresar a neutral. Si Horizon cambia el par a un estilo de Joy-Con individual, ambos canales de movimiento vuelven a neutral. La salida caduca a los 100 ms y el worker intenta reabrir un flujo detenido tras 500 ms. El juego lee una publicación atómica con una sola tentativa.
 - `Handheld` y `FullKey` conservan la inclinación histórica de un sensor cuando se activa explícitamente el proveedor físico. El Whammy sigue en el stick derecho. Al pasar a JoyDual el izquierdo asume Star Power y el derecho Whammy. La opción anterior `input_guitar_motion_physical_left` desaparece al usar ambos handles.
-- Los planos físicos provisionales son X para la izquierda y Y para la derecha, ambos con polaridad positiva. Se pueden ajustar por consola con `input_guitar_motion_physical_axis`, `input_guitar_motion_physical_invert`, `input_guitar_motion_physical_right_axis` e `input_guitar_motion_physical_right_invert`. Los planos admiten `x`, `y` y `z`.
+- Los planos físicos son X para la izquierda y Y para la derecha, ambos invertidos a partir de las tomas físicas. Se pueden ajustar por consola con `input_guitar_motion_physical_axis`, `input_guitar_motion_physical_invert`, `input_guitar_motion_physical_right_axis` e `input_guitar_motion_physical_right_invert`. Los planos admiten `x`, `y` y `z`.
 
 ## Verificación local
 
@@ -51,7 +53,7 @@ Secuencia de control con el stick izquierdo de T16C. Usar `setStick LEFT 0 0` du
 - En `synthetic-aligned/` se usó el NRO de `5feca2c` y Strum con un adelanto de 35 ms. Las capturas 031–033 muestran sostenidos acertados. En el PCM alineado con el baseline, un pico de 741,0 Hz bajó a 719,0 Hz con medio giro; uno de 656,2 Hz a 617,4 Hz con giro máximo; y uno de 829,3 Hz a 797,1 Hz con el stick derecho. Después de centrar, el pico de 657,5 Hz del baseline correspondió a 657,7 Hz.
 - Las capturas 034–036 muestran Star Power cargado, todavía listo con la inclinación negativa, y activo con la inclinación positiva. En la activación coincidieron ambos carriers al máximo. El juego registró un frame de 317 ms con dos shaders y un pipeline nuevos, tras el cual ambas salidas cedieron a neutral al vencer su frescura. El replay abandonó la canción antes de la segunda activación. La traza posterior muestra que el carrier volvió a armarse; falta observar el segundo disparo en el HUD dentro de la misma partida.
 
-- `minus-control/` confirmó el botón alternativo en otra toma con carga lista. La captura 033 muestra Star Power activo y el log registra Back `0x0020` junto al traste rojo, con `RX=-27903` de reposo. El recorte de 3,847–41 s produjo 29,903 FPS nuevos, p95 de 33,508 ms y p99 de 33,663 ms. El mismo recorte del baseline archivado produjo 29,957 FPS, p95 de 33,501 ms y p99 de 33,631 ms. Ambas tomas tuvieron cero huecos de 100 ms o más. Es un recorte funcional con trazas y capturas.
+- `minus-control/` confirmó el botón alternativo en otra toma con carga lista. La captura 033 muestra Star Power activo y el log registra Back `0x0020` junto al traste rojo, con `RX=-27903` de reposo. El recorte de 3,847–41 s produjo 29,903 FPS nuevos, p95 de 33,508 ms y p99 de 33,663 ms. El mismo recorte del baseline archivado produjo 29,957 FPS, p95 de 33,501 ms y p99 de 33,631 ms. Ambos recortes tuvieron cero huecos de 100 ms o más. Es un recorte funcional con trazas y capturas.
 - Las 13 capturas programadas en las tomas `synthetic-aligned/` y `minus-control/` conservaron imagen visible. La observación continua de micropantallazos queda en la prueba física.
 
 Una última toma, `rearm/`, mantuvo la inclinación positiva 35,4 s. La traza conservó `RY=32767` al centrar solo el eje de Whammy, volvió a `RY=-13057` al centrar la izquierda y volvió a `RY=32767` tras un nuevo gesto. El medidor permaneció por debajo de la carga necesaria al final de la toma. Entre 3,847 y 80 s se midieron 29,927 FPS nuevos, p95/p99 de 33,467/33,577 ms y cero huecos ≥100 ms. El mismo recorte del baseline dio 29,953 FPS y 33,495/33,640 ms.
@@ -80,7 +82,7 @@ La vuelta 2 registró un hueco de 267 ms a los 60,12 s durante la creación de d
 6. En una canción Easy con Star Power cargado, repetir los casos positivos y negativos, mantener el gesto y comprobar el rearme tras regresar a neutral. En un sostenido, probar tres niveles de Whammy, regreso a reposo, movimiento simultáneo, Minus y stick derecho. Probar desconexión y reconexión de cada lado por separado y volver a iniciar con el modo de movimiento apagado.
 7. Para comparar rendimiento usar las mismas opciones del baseline stock, 1280×720 portátil, 30 FPS, misma canción/dificultad/escenario e input equivalente. Apagar las trazas de entrada, comparar FPS y frametimes p95/p99 en tres corridas, y observar la consola durante gameplay para detectar micropantallazos negros.
 
-## Estado al entregar la prueba física
+## Estado antes de la primera toma física
 
 | Criterio | Estado |
 | --- | --- |
@@ -92,3 +94,48 @@ La vuelta 2 registró un hueco de 267 ms a los 60,12 s durante la creación de d
 | Rendimiento y micropantallazos con Joy-Con reales | Pendiente de observación directa con las trazas apagadas. |
 
 La Switch quedó en el menú principal de la variante física con trazas. El lanzamiento transitorio está en `out/phase72/t16c/physical-probe/`, captura 022. El log de la próxima toma va a `sdmc:/switch/gh3-nx-joycon-phase72/runs/physical-probe/game.log`. Antes del lanzamiento, la lectura FTP volvió a cotejar la configuración estable y el perfil stock de sys-clk. La rama queda preparada para continuar tras la prueba de los dos mandos desacoplados.
+
+## Primera toma con los Joy-Con desacoplados
+
+La consola cambió a `NpadJoyDual` (`style=0x04`). Libnx inició por separado los handles `0x00000005` y `0x00010005`. Se recogieron 1 097 muestras trazadas por lado desde el cambio de estilo. El log y el perfil están en `out/phase72/t16c/physical-imus/`.
+
+- Izquierdo. En la primera elevación, el plano X pasó de aproximadamente −100° a −127° y conservó una proyección gravitacional cercana a 1 G². El movimiento opuesto lo llevó a unos −75°. El plano Y cambió poco durante esa secuencia. El reposo aprendido al conectar, −75,3°, se había desplazado unos 24° al adoptar el agarre de juego. El carrier permaneció en −13 057; esta primera secuencia no alcanzó 45° respecto del agarre estable.
+- Derecho. El plano Y presentó las excursiones más claras, de aproximadamente −80° y −150° respecto del agarre, con `plane_g2` entre 0,9 y 1,0 G² en las poses sostenidas. X se acercó a la singularidad durante el primer giro. Con la polaridad original, las poses sostenidas entregaron Whammy cero.
+- La polaridad candidata para la segunda toma fue X invertido a la izquierda y Y invertido a la derecha. El umbral permaneció en 45° y se tomó el reposo antes de mover los mandos.
+
+## Segunda toma y ajuste físico
+
+La toma con X e Y invertidos calibró el reposo en −99,2° a la izquierda y 178,1° a la derecha. Evidencia en `out/phase72/t16c/physical-polarity-log/`.
+
+- El izquierdo llegó a +43,2° en la toma y el movimiento contrario dio −24,4°. RY permaneció en reposo. Al devolver la mano al agarre, la postura estable quedó entre +10° y +14° respecto al reposo inicial. Esto excede la zona de rearme física de ±5° que usó ese NRO.
+- El derecho devolvió aproximadamente 21 200–24 500 durante la primera pose sostenida, 32 767 durante la segunda y 0 al centrar o girar en sentido contrario. El izquierdo se mantuvo en reposo durante los giros derechos.
+- El ajuste físico fija X invertido para Star Power y Y invertido para Whammy. Con el umbral inicial de 45°, la zona neutral física sube a ±15°. El código conserva al menos 5° entre la zona neutral y cualquier umbral configurado. La simulación conserva ±5°. La prueba host cubre la recuperación de una interrupción geométrica al regresar 12° respecto al reposo, la ausencia de disparo a 43° y la activación y el rearme por encima de 45°.
+
+Para `a951e37`, `tools/setup_sdk.sh --check` verificó la serie SDK, el NRO enlazó completo y pasó `tools/check_nro.py`. La suite host pasó 364 pruebas y se repitieron 15 pruebas focalizadas. El lanzamiento con las nuevas opciones por defecto quedó en el menú principal mediante NetLoader. Sus argumentos están en `out/phase72/t16c/physical-validation/launch.json`.
+
+## Partida manual con los Joy-Con
+
+Con `a951e37`, la captura `out/phase72/t16c/physical-validation/later-in-song.jpg` muestra Star Power activo. El jugador confirmó una activación al levantar el izquierdo, después de varios intentos, y percibió el Whammy físico como leve al girar rápido. Reportó cero destellos negros durante la partida.
+
+- El log `out/phase72/t16c/physical-validation-evidence/game.log` registra dos excursiones izquierdas con `RY=32767`, de 1,28 y 0,21 segundos entre la primera y última muestra trazada de cada una. Hubo reposo entre ambas y cero flancos de Back en el log. Un segundo disparo en el HUD sigue pendiente.
+- El derecho produjo valores intermedios y 32 767, con retorno a cero. El máximo sigue siendo el recorrido del eje que acepta el juego de Xbox 360.
+- Durante una interrupción de 8,92 s del izquierdo, el derecho publicó 43 muestras. Durante otra de 6,07 s del derecho, el izquierdo publicó 29. Cada sensor volvió a abrir su propio handle, mantuvo salida neutral durante la recuperación y recuperó la calibración. El perfilador registró 48 muestras a 1020,0 / 460,8 / 1331,2 MHz. La toma con trazas confirma los clocks y el resultado visual de esa partida.
+
+## Sensibilidad configurable
+
+Los valores físicos por defecto pasan a 25° para Star Power y 30° para Whammy máximo, según el ajuste indicado tras la partida. La zona neutral izquierda sigue en 15° con el umbral de 25°, y el Whammy empieza desde 10°. La detección izquierda permite recuperarse tras una pérdida breve de orientación si el gesto todavía no se ha disparado. La frescura del flujo conserva el límite de 100 ms. Si el gesto ya estaba activo, una muestra inválida exige volver a neutral.
+
+Agregar las siguientes claves al nivel raíz de `gh3.toml`, al lado del NRO, y reiniciar GH3 al cambiar un valor. El preset de simulación conserva 45° para Star Power y 50° para Whammy máximo.
+
+```toml
+input_guitar_alt = true
+input_guitar_motion_physical = true
+input_guitar_motion_physical_star_power_deg = 25.0
+input_guitar_motion_physical_whammy_full_deg = 30.0
+```
+
+Se verificó el NRO `e5d2b69` con `tools/check_nro.py`, la serie SDK completa, 364 pruebas host y 15 pruebas focalizadas. La prueba en consola usó el TOML de `sdmc:/switch/gh3-nx-joycon-2530/`. Las opciones de entrada se leyeron desde ese archivo. El lanzamiento por NetLoader no pasó overrides de entrada por línea de comando.
+
+- Izquierdo. Dos excursiones distintas publicaron 32 767, con reposo entre ambas. Los máximos angulares trazados fueron 35,4° y 44,9°, inferiores al umbral anterior de 45°.
+- Derecho. La pose de 15,8° dio hasta 9 556 de 32 767. A 30,2° se registró el máximo de 32 767. El canal volvió a cero entre giros.
+- Evidencia del TOML aplicado en `out/phase72/t16c/physical-25-30-config/` y trazas de la consola en `out/phase72/t16c/physical-25-30-evidence/`. Quedan abiertos el segundo disparo con carga dentro de la misma canción usando el ajuste nuevo, la regresión del replay y una comparación de frametimes con los Joy-Con físicos y las trazas apagadas.
