@@ -159,7 +159,7 @@ void CheckSyntheticGameplayInput() {
 }
 
 void CheckSensorRecovery() {
-  PhysicalGuitarTilt left{{5.0, 45.0}, GuitarMotionAxis::kX, false, GuitarMotionGesture::kStarPower};
+  PhysicalGuitarTilt left{{15.0, 45.0}, GuitarMotionAxis::kX, true, GuitarMotionGesture::kStarPower};
   PhysicalGuitarTilt right{{10.0, 50.0}, GuitarMotionAxis::kY, false, GuitarMotionGesture::kWhammy};
   PhysicalGuitarTilt legacy{{10.0, 55.0}, false, false};
   uint64_t now = 0;
@@ -171,7 +171,7 @@ void CheckSensorRecovery() {
     right.Update(GuitarSyntheticSixAxisImu(0, seq, 16'000'000, true), now);
     legacy.Update(GuitarSyntheticSixAxisImu(0, seq, 16'000'000), now);
   }
-  const auto left_pose = GuitarSyntheticSixAxisImu(DegToCarrier(65), ++seq, 16'000'000);
+  const auto left_pose = GuitarSyntheticSixAxisImu(DegToCarrier(-65), ++seq, 16'000'000);
   auto right_pose = GuitarSyntheticSixAxisImu(DegToCarrier(70), seq, 16'000'000, true);
   for (int i = 0; i < 8; ++i) {
     now += 16'000'000;
@@ -189,7 +189,7 @@ void CheckSensorRecovery() {
     now += 16'000'000;
     ++seq;
     // Raised pose with no gyro motion must not become neutral on reconnect.
-    left.Update(GuitarSyntheticSixAxisImu(DegToCarrier(65), seq, 16'000'000, false, 65.0), now);
+    left.Update(GuitarSyntheticSixAxisImu(DegToCarrier(-65), seq, 16'000'000, false, -65.0), now);
     right.Update(GuitarSyntheticSixAxisImu(DegToCarrier(70), seq, 16'000'000, true, 70.0f), now);
   }
   assert(!left.calibrated());
@@ -200,7 +200,7 @@ void CheckSensorRecovery() {
     right.Update(GuitarSyntheticSixAxisImu(DegToCarrier(70), seq, 16'000'000, true, 70.0f), now);
   }
   assert(left.calibrated());
-  assert(left.Update(GuitarSyntheticSixAxisImu(DegToCarrier(60), ++seq, 16'000'000), now));
+  assert(left.Update(GuitarSyntheticSixAxisImu(DegToCarrier(-60), ++seq, 16'000'000), now));
   assert(left.Ry(now) == 32767);
   assert(right.Whammy(now) == 32767);
   right.Update({}, now);
@@ -213,7 +213,16 @@ void CheckSensorRecovery() {
   assert(!left.Update(bad, now));
   assert(left.Ry(now) == kGuitarAltRestRy);
   assert(left.awaiting_neutral());
-  assert(left.Update(GuitarSyntheticSixAxisImu(DegToCarrier(60), ++seq, 16'000'000), now));
+  assert(left.Update(GuitarSyntheticSixAxisImu(DegToCarrier(-60), ++seq, 16'000'000), now));
+  assert(left.Ry(now) == kGuitarAltRestRy);
+  // The physical grip can return about 12 degrees from its initial rest.
+  assert(left.Update(GuitarSyntheticSixAxisImu(DegToCarrier(-12), ++seq, 16'000'000, false, -12.0), now));
+  assert(!left.awaiting_neutral());
+  assert(left.Update(GuitarSyntheticSixAxisImu(DegToCarrier(-43), ++seq, 16'000'000), now));
+  assert(left.Ry(now) == kGuitarAltRestRy);
+  assert(left.Update(GuitarSyntheticSixAxisImu(DegToCarrier(-55), ++seq, 16'000'000), now));
+  assert(left.Ry(now) == 32767);
+  assert(left.Update(GuitarSyntheticSixAxisImu(DegToCarrier(-12), ++seq, 16'000'000), now));
   assert(left.Ry(now) == kGuitarAltRestRy);
 }
 

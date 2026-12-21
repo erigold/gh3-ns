@@ -159,7 +159,7 @@ index 8b5e779f..8b0857fd 100644
 +
  }  // namespace rex::input
 diff --git a/include/rex/input/switch/guitar_motion_sensor.h b/include/rex/input/switch/guitar_motion_sensor.h
-index cd83fca1..fe83deb4 100644
+index cd83fca1..37302b83 100644
 --- a/include/rex/input/switch/guitar_motion_sensor.h
 +++ b/include/rex/input/switch/guitar_motion_sensor.h
 @@ -6,12 +6,29 @@ namespace rex::input::nx {
@@ -220,7 +220,15 @@ index cd83fca1..fe83deb4 100644
      if (!calibrated_) {
        LearnRest(angle, gravity, NormSquared(sample.angular_velocity), now_ns);
        return true;
-@@ -69,8 +88,32 @@ class PhysicalGuitarTilt {
+@@ -62,15 +81,39 @@ class PhysicalGuitarTilt {
+     if (awaiting_neutral_) {
+       // A long gap in orientation requires a valid return to the established
+       // rest. Returning directly in a raised pose cannot start a gesture.
+-      if (std::abs(displacement) <= 5.0 && IsQuiet(gravity, NormSquared(sample.angular_velocity))) {
++      if (IsNeutral(displacement) && IsQuiet(gravity, NormSquared(sample.angular_velocity))) {
+         awaiting_neutral_ = false;
+       }
+       ClearOutput();
        return true;
      }
      const double directed = invert_ ? -displacement : displacement;
@@ -275,7 +283,28 @@ index cd83fca1..fe83deb4 100644
    static double NormSquared(const HidVector& v) {
      return double(v.x)*v.x + double(v.y)*v.y + double(v.z)*v.z;
    }
-@@ -142,8 +193,9 @@ class PhysicalGuitarTilt {
+@@ -104,6 +155,11 @@ class PhysicalGuitarTilt {
+     return gravity >= 0.85 * 0.85 && gravity <= 1.15 * 1.15 && gyro <= 0.05 * 0.05;
+   }
+ 
++  bool IsNeutral(double displacement) const {
++    const double neutral_deg = gesture_ == GuitarMotionGesture::kStarPower ? range_.start_deg : 5.0;
++    return std::abs(displacement) <= neutral_deg;
++  }
++
+   void ClearOutput() {
+     filtered_deg_ = 0;
+     full_excursion_ = false;
+@@ -118,7 +174,7 @@ class PhysicalGuitarTilt {
+   }
+ 
+   void LearnRest(double angle, double gravity, double gyro, uint64_t now_ns) {
+-    if ((have_rest_ && std::abs(std::remainder(angle - rest_deg_, 360.0)) > 5.0) ||
++    if ((have_rest_ && !IsNeutral(std::remainder(angle - rest_deg_, 360.0))) ||
+         !IsQuiet(gravity, gyro)) {
+       rest_samples_ = 0;
+       return;
+@@ -142,8 +198,9 @@ class PhysicalGuitarTilt {
    }
  
    GuitarMotionRange range_;
@@ -286,7 +315,7 @@ index cd83fca1..fe83deb4 100644
    bool calibrated_ = false;
    bool have_sequence_ = false;
    bool have_rest_ = false;
-@@ -161,4 +213,37 @@ class PhysicalGuitarTilt {
+@@ -161,4 +218,37 @@ class PhysicalGuitarTilt {
    int16_t ry_ = kGuitarAltRestRy;
  };
  
@@ -361,7 +390,7 @@ index 81b5839e..4ae0c7e6 100644
    void EnumerateDevices(std::vector<DeviceInfo>& out) override;
    X_RESULT GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) override;
 diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
-index 172f356d..dde7378d 100644
+index 172f356d..2ed51db0 100644
 --- a/src/input/input_system.cpp
 +++ b/src/input/input_system.cpp
 @@ -21,9 +21,14 @@
@@ -397,24 +426,25 @@ index 172f356d..dde7378d 100644
  REXCVAR_DEFINE_STRING(input_guitar_motion_physical_axis, "x", "Input",
 -                     "Experimental physical tilt axis")
 -    .allowed({"x", "y"})
-+                     "Physical guitar tilt plane (provisional for detached Joy-Con L)")
++                     "Physical guitar tilt plane for detached Joy-Con L")
 +    .allowed({"x", "y", "z"})
-     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
- REXCVAR_DEFINE_BOOL(input_guitar_motion_physical_invert, false, "Input",
--                   "Invert the reported physical tilt angle (activation uses either direction)")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_BOOL(input_guitar_motion_physical_invert, true, "Input",
 +                   "Invert physical tilt direction for detached Joy-Con L")
 +    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 +REXCVAR_DEFINE_STRING(input_guitar_motion_physical_right_axis, "y", "Input",
-+                     "Provisional physical Whammy plane for detached Joy-Con R")
++                     "Physical Whammy plane for detached Joy-Con R")
 +    .allowed({"x", "y", "z"})
 +    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-+REXCVAR_DEFINE_BOOL(input_guitar_motion_physical_right_invert, false, "Input",
++REXCVAR_DEFINE_BOOL(input_guitar_motion_physical_right_invert, true, "Input",
 +                   "Invert physical Whammy direction for detached Joy-Con R")
 +    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 +REXCVAR_DEFINE_DOUBLE(input_guitar_motion_star_power_deg, 45.0, "Input",
 +                     "Positive detached Joy-Con L tilt for Star Power")
 +    .range(10.0, 90.0)
-+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+-REXCVAR_DEFINE_BOOL(input_guitar_motion_physical_invert, false, "Input",
+-                   "Invert the reported physical tilt angle (activation uses either direction)")
 +REXCVAR_DEFINE_DOUBLE(input_guitar_motion_whammy_dead_deg, 10.0, "Input",
 +                     "Detached Joy-Con R Whammy dead zone")
 +    .range(0.0, 30.0)
@@ -552,7 +582,7 @@ index 172f356d..dde7378d 100644
          }
          input->AddDriver(std::move(switch_driver));
 diff --git a/src/input/switch/switch_input_driver.cpp b/src/input/switch/switch_input_driver.cpp
-index f4052585..330695d9 100644
+index f4052585..a1d84cfd 100644
 --- a/src/input/switch/switch_input_driver.cpp
 +++ b/src/input/switch/switch_input_driver.cpp
 @@ -232,7 +232,7 @@ class SwitchInputDriver::GuitarMotionWorker {
@@ -564,7 +594,7 @@ index f4052585..330695d9 100644
      if (device != last_device_) {
        last_device_ = device;
        ++source_epoch_;
-@@ -240,151 +240,167 @@ class SwitchInputDriver::GuitarMotionWorker {
+@@ -240,151 +240,169 @@ class SwitchInputDriver::GuitarMotionWorker {
      }
      const auto source = requested_.load();
      if (!source) {
@@ -734,8 +764,10 @@ index f4052585..330695d9 100644
 +        if (next_layout && next_layout != layout) {
            layout = next_layout;
 +          const bool dual = (layout & 0xff) == HidNpadStyleTag_NpadJoyDual;
++          // The detached grip can settle about 12 degrees from initial rest.
++          const double neutral_deg = std::min(15.0, options_.star_power_deg - 5.0);
 +          left.tilt = PhysicalGuitarTilt(
-+              dual ? GuitarMotionRange{5.0, options_.star_power_deg}
++              dual ? GuitarMotionRange{neutral_deg, options_.star_power_deg}
 +                   : GuitarMotionRange{options_.start_deg, options_.full_deg},
 +              options_.axis, options_.invert,
 +              dual ? GuitarMotionGesture::kStarPower : GuitarMotionGesture::kLegacyTilt);
@@ -842,7 +874,7 @@ index f4052585..330695d9 100644
    }
  
    GuitarMotionOptions options_;
-@@ -393,8 +409,10 @@ class SwitchInputDriver::GuitarMotionWorker {
+@@ -393,8 +411,10 @@ class SwitchInputDriver::GuitarMotionWorker {
    std::atomic<bool> stop_{false};
    std::atomic<uint64_t> requested_{0};
    std::atomic<uint64_t> publication_sequence_{0};
@@ -855,7 +887,7 @@ index f4052585..330695d9 100644
    std::thread thread_;
  };
  
-@@ -402,13 +420,13 @@ void SwitchInputDriver::StartGuitarMotion(GuitarMotionOptions options) {
+@@ -402,13 +422,13 @@ void SwitchInputDriver::StartGuitarMotion(GuitarMotionOptions options) {
    guitar_motion_ = std::make_unique<GuitarMotionWorker>(options);
  }
  
@@ -872,7 +904,7 @@ index f4052585..330695d9 100644
    }
    uint64_t source = 0;
    const auto slot_index = static_cast<uint64_t>(id) & 0xff;
-@@ -421,9 +439,10 @@ int16_t SwitchInputDriver::ReadGuitarMotion(DeviceId id) {
+@@ -421,9 +441,10 @@ int16_t SwitchInputDriver::ReadGuitarMotion(DeviceId id) {
        npad = HidNpadIdType_Handheld;
      }
      const auto styles = padIsNpadActive(&slot->pad, npad) ? hidGetNpadStyleSet(npad) : 0;
