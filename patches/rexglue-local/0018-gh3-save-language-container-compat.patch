@@ -1,0 +1,529 @@
+diff --git ab/include/rex/system/xam/gh3_save_compat.h bb/include/rex/system/xam/gh3_save_compat.h
+new file mode 100644
+index 0000000..064e31a
+--- /dev/null
++++ bb/include/rex/system/xam/gh3_save_compat.h
+@@ -0,0 +1,202 @@
++#pragma once
++
++#include <array>
++#include <cstdint>
++#include <filesystem>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include <rex/system/xcontent.h>
++
++namespace rex::system::xam {
++
++constexpr uint32_t kGh3TitleId = 0x415607F7;
++
++// Closed Multi5 allowlist verified from DATA/COMPRESSED/PAK/qb{,_g,_f,_s,_i}.pab.xen
++// (symbol memcard_content_name = 0x628A4E84).
++constexpr std::array<std::string_view, 5> kGh3SaveContainerNames = {
++    "Progress",     // English (user_language = 1)
++    "Fortschritt",  // German  (user_language = 3)
++    "Progression",  // French  (user_language = 4)
++    "Progreso",     // Spanish (user_language = 5)
++    "Progresso",    // Italian (user_language = 6)
++};
++
++inline bool IsGh3LocalizedSaveContainer(std::string_view name) {
++  for (std::string_view candidate : kGh3SaveContainerNames) {
++    if (name == candidate) {
++      return true;
++    }
++  }
++  return false;
++}
++
++inline std::string_view Gh3ExpectedSaveContainerForLanguage(uint32_t user_language) {
++  switch (user_language) {
++    case 1:
++      return "Progress";
++    case 3:
++      return "Fortschritt";
++    case 4:
++      return "Progression";
++    case 5:
++      return "Progreso";
++    case 6:
++      return "Progresso";
++    default:
++      return {};
++  }
++}
++
++inline bool HasValidGh3SavePayload(const std::filesystem::path& container_dir) {
++  std::error_code ec;
++  if (!std::filesystem::is_directory(container_dir, ec) || ec) {
++    return false;
++  }
++  std::error_code ec1, ec2;
++  const bool has_s000 = std::filesystem::is_regular_file(container_dir / "s000.d", ec1) && !ec1;
++  const bool has_toc = std::filesystem::is_regular_file(container_dir / "toc.dat", ec2) && !ec2;
++  return has_s000 || has_toc;
++}
++
++inline std::vector<std::string> ScanGh3SaveContainers(const std::filesystem::path& package_root,
++                                                      bool require_payload) {
++  std::vector<std::string> found;
++  std::error_code ec;
++  if (!std::filesystem::is_directory(package_root, ec) || ec) {
++    return found;
++  }
++  for (std::string_view candidate : kGh3SaveContainerNames) {
++    const auto dir = package_root / std::string(candidate);
++    if (require_payload) {
++      if (HasValidGh3SavePayload(dir)) {
++        found.emplace_back(candidate);
++      }
++    } else {
++      std::error_code dir_ec;
++      if (std::filesystem::is_directory(dir, dir_ec) && !dir_ec) {
++        found.emplace_back(candidate);
++      }
++    }
++  }
++  return found;
++}
++
++enum class Gh3SaveResolutionStatus {
++  kNotApplicable,
++  kCreateRequested,
++  kResolvedSingle,
++  kConflictExactFallback,
++};
++
++struct Gh3SaveResolution {
++  Gh3SaveResolutionStatus status = Gh3SaveResolutionStatus::kNotApplicable;
++  std::string resolved_name;
++  std::vector<std::string> found_containers;
++};
++
++// Normalizes localized GH3 saved-game container names without moving, renaming,
++// merging, or overwriting historical containers on disk.
++inline Gh3SaveResolution ResolveGh3SaveContainer(uint32_t title_id, XContentType content_type,
++                                                 const std::filesystem::path& package_root,
++                                                 std::string_view requested_name,
++                                                 std::string_view sticky_recreate_name = {}) {
++  Gh3SaveResolution res{};
++  res.resolved_name = std::string(requested_name);
++
++  if (title_id != kGh3TitleId || content_type != XContentType::kSavedGame ||
++      !IsGh3LocalizedSaveContainer(requested_name)) {
++    res.status = Gh3SaveResolutionStatus::kNotApplicable;
++    return res;
++  }
++
++  auto with_payload = ScanGh3SaveContainers(package_root, /*require_payload=*/true);
++  if (with_payload.size() == 1) {
++    res.status = Gh3SaveResolutionStatus::kResolvedSingle;
++    res.resolved_name = with_payload.front();
++    res.found_containers = std::move(with_payload);
++    return res;
++  }
++  if (with_payload.size() > 1) {
++    // Conflict: multiple independent localized saves exist. Never merge or silently overwrite.
++    res.status = Gh3SaveResolutionStatus::kConflictExactFallback;
++    res.resolved_name = std::string(requested_name);
++    res.found_containers = std::move(with_payload);
++    return res;
++  }
++
++  // Zero containers with s000.d/toc.dat payload on disk.
++  // First preserve the historical directory name if we are mid CREATE_ALWAYS/TRUNCATE_EXISTING.
++  if (!sticky_recreate_name.empty() && IsGh3LocalizedSaveContainer(sticky_recreate_name)) {
++    res.status = Gh3SaveResolutionStatus::kResolvedSingle;
++    res.resolved_name = std::string(sticky_recreate_name);
++    return res;
++  }
++
++  // Handle newly created (not yet populated) container directories cleanly.
++  auto dirs = ScanGh3SaveContainers(package_root, /*require_payload=*/false);
++  if (dirs.size() == 1) {
++    res.status = Gh3SaveResolutionStatus::kResolvedSingle;
++    res.resolved_name = dirs.front();
++    res.found_containers = std::move(dirs);
++    return res;
++  }
++  if (dirs.size() > 1) {
++    res.status = Gh3SaveResolutionStatus::kConflictExactFallback;
++    res.resolved_name = std::string(requested_name);
++    res.found_containers = std::move(dirs);
++    return res;
++  }
++
++  res.status = Gh3SaveResolutionStatus::kCreateRequested;
++  res.resolved_name = std::string(requested_name);
++  return res;
++}
++
++// Presents a single physical GH3 save container under the active user_language's
++// expected XCONTENT_DATA.file_name during enumeration, while refusing aliasing
++// whenever multiple localized save containers exist (conflict preservation).
++inline std::optional<std::string> ResolveGh3EnumeratedSaveAlias(
++    uint32_t title_id, XContentType content_type, const std::filesystem::path& package_root,
++    uint32_t user_language, std::string_view physical_dir_name,
++    std::vector<std::string>* conflict_out = nullptr) {
++  if (title_id != kGh3TitleId || content_type != XContentType::kSavedGame ||
++      !IsGh3LocalizedSaveContainer(physical_dir_name)) {
++    return std::nullopt;
++  }
++
++  const std::string_view expected = Gh3ExpectedSaveContainerForLanguage(user_language);
++  if (expected.empty()) {
++    return std::nullopt;
++  }
++
++  auto with_payload = ScanGh3SaveContainers(package_root, /*require_payload=*/true);
++  if (with_payload.size() > 1) {
++    if (conflict_out) {
++      *conflict_out = std::move(with_payload);
++    }
++    return std::nullopt;
++  }
++  if (with_payload.size() == 1) {
++    if (with_payload.front() == physical_dir_name) {
++      return std::string(expected);
++    }
++    return std::nullopt;
++  }
++
++  auto dirs = ScanGh3SaveContainers(package_root, /*require_payload=*/false);
++  if (dirs.size() > 1) {
++    if (conflict_out) {
++      *conflict_out = std::move(dirs);
++    }
++    return std::nullopt;
++  }
++  if (dirs.size() == 1 && dirs.front() == physical_dir_name) {
++    return std::string(expected);
++  }
++  return std::nullopt;
++}
++
++}  // namespace rex::system::xam
+diff --git a/include/rex/system/xam/content_manager.h b/include/rex/system/xam/content_manager.h
+index 949d185..a20c99e 100644
+--- a/include/rex/system/xam/content_manager.h
++++ b/include/rex/system/xam/content_manager.h
+@@ -185,6 +185,10 @@ class ContentManager {
+  private:
+   std::filesystem::path ResolvePackageRoot(uint64_t xuid, XContentType content_type,
+                                            uint32_t title_id = -1);
++  std::string ResolveEffectiveFileName(uint64_t xuid, uint32_t title_id,
++                                       XContentType content_type,
++                                       std::string_view file_name,
++                                       bool consume_sticky = false);
+   std::filesystem::path ResolvePackagePath(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
+   std::filesystem::path ResolvePackageHeaderPath(const std::string_view file_name, uint64_t xuid,
+                                                  uint32_t title_id,
+diff --git a/src/system/xam/content_manager.cpp b/src/system/xam/content_manager.cpp
+index 9a9827c..8f01904 100644
+--- a/src/system/xam/content_manager.cpp
++++ b/src/system/xam/content_manager.cpp
+@@ -11,18 +11,24 @@
+ 
+ #include <array>
+ #include <cstring>
++#include <mutex>
+ #include <queue>
+ #include <string>
++#include <unordered_map>
+ 
+ #include <fmt/format.h>
+ 
++#include <rex/cvar.h>
+ #include <rex/filesystem.h>
+ #include <rex/filesystem/devices/host_path_device.h>
+ #include <rex/filesystem/devices/stfs_container_device.h>
++#include <rex/logging.h>
+ #include <rex/string.h>
++#include <rex/system/flags.h>
+ #include <rex/system/kernel_state.h>
+ #include <rex/system/xam/content_device.h>
+ #include <rex/system/xam/content_manager.h>
++#include <rex/system/xam/gh3_save_compat.h>
+ #include <rex/system/xfile.h>
+ #include <rex/system/xobject.h>
+ 
+@@ -38,6 +44,14 @@ static const char* kGameContentHeaderDirName = "Headers";
+ 
+ static int content_device_id_ = 0;
+ 
++struct Gh3SaveCompatState {
++  std::string sticky_container;
++  bool logged_conflict = false;
++};
++
++static std::mutex g_gh3_save_compat_mutex;
++static std::unordered_map<const ContentManager*, Gh3SaveCompatState> g_gh3_save_compat_state;
++
+ ContentPackage::ContentPackage(KernelState* kernel_state, const std::string_view root_name,
+                                const XCONTENT_AGGREGATE_DATA& data,
+                                const std::filesystem::path& package_path)
+@@ -83,7 +97,10 @@ void ContentPackage::LoadPackageLicenseMask(const std::filesystem::path header_p
+ ContentManager::ContentManager(KernelState* kernel_state, const std::filesystem::path& root_path)
+     : kernel_state_(kernel_state), root_path_(root_path) {}
+ 
+-ContentManager::~ContentManager() = default;
++ContentManager::~ContentManager() {
++  std::lock_guard<std::mutex> lock(g_gh3_save_compat_mutex);
++  g_gh3_save_compat_state.erase(this);
++}
+ 
+ std::filesystem::path ContentManager::ResolvePackageRoot(uint64_t xuid, XContentType content_type,
+                                                          uint32_t title_id) {
+@@ -99,6 +116,58 @@ std::filesystem::path ContentManager::ResolvePackageRoot(uint64_t xuid, XContent
+   return root_path_ / xuid_str / title_id_str / content_type_str;
+ }
+ 
++std::string ContentManager::ResolveEffectiveFileName(uint64_t xuid, uint32_t title_id,
++                                                     XContentType content_type,
++                                                     std::string_view file_name,
++                                                     bool consume_sticky) {
++  if (title_id == kCurrentlyRunningTitleId) {
++    title_id = kernel_state_->title_id();
++  }
++  uint64_t used_xuid = xuid;
++  if (content_type == XContentType::kMarketplaceContent) {
++    used_xuid = 0;
++  }
++  auto package_root = ResolvePackageRoot(used_xuid, content_type, title_id);
++  std::string sticky_copy;
++  {
++    std::lock_guard<std::mutex> lock(g_gh3_save_compat_mutex);
++    sticky_copy = g_gh3_save_compat_state[this].sticky_container;
++  }
++  auto res = ResolveGh3SaveContainer(title_id, content_type, package_root, file_name,
++                                     sticky_copy);
++  if (res.status == Gh3SaveResolutionStatus::kResolvedSingle) {
++    if (consume_sticky) {
++      std::lock_guard<std::mutex> lock(g_gh3_save_compat_mutex);
++      g_gh3_save_compat_state[this].sticky_container.clear();
++    }
++    if (res.resolved_name != file_name) {
++      REXLOG_INFO("gh3-save-compat: resolved localized container '{}' -> '{}' under {}",
++                  file_name, res.resolved_name, package_root.string());
++    }
++  } else if (res.status == Gh3SaveResolutionStatus::kConflictExactFallback) {
++    bool should_log = false;
++    {
++      std::lock_guard<std::mutex> lock(g_gh3_save_compat_mutex);
++      auto& st = g_gh3_save_compat_state[this];
++      if (!st.logged_conflict) {
++        st.logged_conflict = true;
++        should_log = true;
++      }
++    }
++    if (should_log) {
++      std::string joined;
++      for (size_t i = 0; i < res.found_containers.size(); ++i) {
++        if (i > 0) joined += ", ";
++        joined += res.found_containers[i];
++      }
++      REXLOG_WARN("gh3-save-compat: multiple localized save containers [{}] under {}; "
++                  "refusing silent merge/overwrite and using exact requested container '{}'",
++                  joined, package_root.string(), file_name);
++    }
++  }
++  return res.resolved_name;
++}
++
+ std::filesystem::path ContentManager::ResolvePackagePath(uint64_t xuid,
+                                                          const XCONTENT_AGGREGATE_DATA& data) {
+   uint64_t used_xuid = (data.xuid != uint64_t(-1) && data.xuid != 0) ? uint64_t(data.xuid) : xuid;
+@@ -111,7 +180,9 @@ std::filesystem::path ContentManager::ResolvePackagePath(uint64_t xuid,
+   // Content path:
+   // content_root/xuid/title_id/content_type/data_file_name/
+   auto package_root = ResolvePackageRoot(used_xuid, data.content_type, data.title_id);
+-  return package_root / rex::to_path(data.file_name());
++  auto effective_name = ResolveEffectiveFileName(used_xuid, data.title_id, data.content_type,
++                                                 data.file_name());
++  return package_root / rex::to_path(effective_name);
+ }
+ 
+ std::filesystem::path ContentManager::ResolvePackageHeaderPath(const std::string_view file_name,
+@@ -155,15 +226,72 @@ std::vector<XCONTENT_AGGREGATE_DATA> ContentManager::ListContent(uint32_t device
+       continue;
+     }
+ 
++    const std::string physical_name = rex::path_to_utf8(file_info.name);
+     XCONTENT_AGGREGATE_DATA content_data{};
+-    if (ReadContentHeaderFile(rex::path_to_utf8(file_info.name), xuid, title_id,
++    if (ReadContentHeaderFile(physical_name, xuid, title_id,
+                               content_type, content_data) == X_ERROR_SUCCESS) {
++      std::vector<std::string> conflict;
++      if (auto alias = ResolveGh3EnumeratedSaveAlias(
++              title_id, content_type, package_root, REXCVAR_GET(user_language),
++              physical_name, &conflict)) {
++        if (*alias != physical_name) {
++          content_data.set_file_name(*alias);
++          content_data.set_display_name(rex::string::to_utf16(*alias));
++        }
++      } else if (!conflict.empty()) {
++        bool should_log = false;
++        {
++          std::lock_guard<std::mutex> lock(g_gh3_save_compat_mutex);
++          auto& st = g_gh3_save_compat_state[this];
++          if (!st.logged_conflict) {
++            st.logged_conflict = true;
++            should_log = true;
++          }
++        }
++        if (should_log) {
++          std::string joined;
++          for (size_t i = 0; i < conflict.size(); ++i) {
++            if (i > 0) joined += ", ";
++            joined += conflict[i];
++          }
++          REXLOG_WARN("gh3-save-compat: multiple localized save containers [{}] under {}; "
++                      "listing exact physical containers without aliasing",
++                      joined, package_root.string());
++        }
++      }
+       result.emplace_back(std::move(content_data));
+     } else {
++      std::string exposed_name = physical_name;
++      std::vector<std::string> conflict;
++      if (auto alias = ResolveGh3EnumeratedSaveAlias(
++              title_id, content_type, package_root, REXCVAR_GET(user_language),
++              physical_name, &conflict)) {
++        exposed_name = *alias;
++      } else if (!conflict.empty()) {
++        bool should_log = false;
++        {
++          std::lock_guard<std::mutex> lock(g_gh3_save_compat_mutex);
++          auto& st = g_gh3_save_compat_state[this];
++          if (!st.logged_conflict) {
++            st.logged_conflict = true;
++            should_log = true;
++          }
++        }
++        if (should_log) {
++          std::string joined;
++          for (size_t i = 0; i < conflict.size(); ++i) {
++            if (i > 0) joined += ", ";
++            joined += conflict[i];
++          }
++          REXLOG_WARN("gh3-save-compat: multiple localized save containers [{}] under {}; "
++                      "listing exact physical containers without aliasing",
++                      joined, package_root.string());
++        }
++      }
+       content_data.device_id = device_id;
+       content_data.content_type = content_type;
+-      content_data.set_display_name(rex::path_to_utf16(file_info.name));
+-      content_data.set_file_name(rex::path_to_utf8(file_info.name));
++      content_data.set_display_name(rex::string::to_utf16(exposed_name));
++      content_data.set_file_name(exposed_name);
+       content_data.title_id = title_id;
+       content_data.xuid = xuid;
+       result.emplace_back(std::move(content_data));
+@@ -198,8 +326,10 @@ X_RESULT ContentManager::WriteContentHeaderFile(uint64_t xuid, XCONTENT_AGGREGAT
+   }
+   uint64_t used_xuid = (data.xuid != uint64_t(-1) && data.xuid != 0) ? uint64_t(data.xuid) : xuid;
+ 
++  auto effective_name = ResolveEffectiveFileName(used_xuid, data.title_id, data.content_type,
++                                                 data.file_name());
+   auto header_path =
+-      ResolvePackageHeaderPath(data.file_name(), used_xuid, data.title_id, data.content_type);
++      ResolvePackageHeaderPath(effective_name, used_xuid, data.title_id, data.content_type);
+   auto parent_path = header_path.parent_path();
+ 
+   if (!std::filesystem::exists(parent_path)) {
+@@ -264,14 +394,21 @@ X_RESULT ContentManager::CreateContent(const std::string_view root_name, uint64_
+     }
+   }
+ 
+-  auto package_path = ResolvePackagePath(xuid, data);
++  uint64_t used_xuid = (data.xuid != uint64_t(-1) && data.xuid != 0) ? uint64_t(data.xuid) : xuid;
++  if (data.content_type == XContentType::kMarketplaceContent) {
++    used_xuid = 0;
++  }
++  auto package_root = ResolvePackageRoot(used_xuid, data.content_type, data.title_id);
++  auto effective_name = ResolveEffectiveFileName(used_xuid, data.title_id, data.content_type,
++                                                 data.file_name(), /*consume_sticky=*/true);
++  auto package_path = package_root / rex::to_path(effective_name);
+   if (std::filesystem::exists(package_path)) {
+     return X_ERROR_ALREADY_EXISTS;
+   }
+   if (!std::filesystem::create_directories(package_path)) {
+     return X_ERROR_ACCESS_DENIED;
+   }
+-  auto package = ResolvePackage(root_name, xuid, data);
++  auto package = std::make_unique<ContentPackage>(kernel_state_, root_name, data, package_path);
+   assert_not_null(package);
+ 
+   {
+@@ -300,8 +437,11 @@ X_RESULT ContentManager::OpenContent(const std::string_view root_name, uint64_t
+   }
+   auto package = ResolvePackage(root_name, xuid, data);
+   assert_not_null(package);
++  uint64_t used_xuid = (data.xuid != uint64_t(-1) && data.xuid != 0) ? uint64_t(data.xuid) : xuid;
++  auto effective_name = ResolveEffectiveFileName(used_xuid, data.title_id, data.content_type,
++                                                 data.file_name());
+   package->LoadPackageLicenseMask(ResolvePackageHeaderPath(
+-      data.file_name(), xuid, kernel_state_->title_id(), data.content_type));
++      effective_name, used_xuid, kernel_state_->title_id(), data.content_type));
+   content_license = package->GetPackageLicense();
+ 
+   {
+@@ -372,16 +512,32 @@ X_RESULT ContentManager::DeleteContent(uint64_t xuid, const XCONTENT_AGGREGATE_D
+     return X_ERROR_ACCESS_DENIED;
+   }
+ 
+-  auto package_path = ResolvePackagePath(xuid, data);
++  uint64_t used_xuid = (data.xuid != uint64_t(-1) && data.xuid != 0) ? uint64_t(data.xuid) : xuid;
++  auto effective_name = ResolveEffectiveFileName(used_xuid, data.title_id, data.content_type,
++                                                 data.file_name());
++  auto package_path = ResolvePackageRoot(
++                          data.content_type == XContentType::kMarketplaceContent ? 0 : used_xuid,
++                          data.content_type, data.title_id) /
++                      rex::to_path(effective_name);
+   std::error_code ec;
+   auto dir_removed = std::filesystem::remove_all(package_path, ec);
+   if (ec) {
+     return X_ERROR_ACCESS_DENIED;
+   }
+ 
+-  uint64_t used_xuid = (data.xuid != uint64_t(-1) && data.xuid != 0) ? uint64_t(data.xuid) : xuid;
++  uint32_t resolved_title =
++      data.title_id == kCurrentlyRunningTitleId ? kernel_state_->title_id() : uint32_t(data.title_id);
++  if (dir_removed > 0 && resolved_title == kGh3TitleId &&
++      data.content_type == XContentType::kSavedGame &&
++      IsGh3LocalizedSaveContainer(effective_name)) {
++    // Remember the historical container name across CREATE_ALWAYS/TRUNCATE_EXISTING
++    // delete-then-recreate so switching languages never renames or splits the save folder.
++    std::lock_guard<std::mutex> lock(g_gh3_save_compat_mutex);
++    g_gh3_save_compat_state[this].sticky_container = effective_name;
++  }
++
+   auto header_path =
+-      ResolvePackageHeaderPath(data.file_name(), used_xuid, data.title_id, data.content_type);
++      ResolvePackageHeaderPath(effective_name, used_xuid, data.title_id, data.content_type);
+   std::error_code ec2;
+   bool header_removed = std::filesystem::remove(header_path, ec2);
+ 
+@@ -419,11 +575,15 @@ X_RESULT ContentManager::UnmountAndDeleteContent(uint64_t xuid,
+   delete package;
+ 
+   // Delete phase: remove package directory and .header file
+-  auto package_path = ResolvePackagePath(xuid, data);
+-
+   uint64_t used_xuid = (data.xuid != uint64_t(-1) && data.xuid != 0) ? uint64_t(data.xuid) : xuid;
++  auto effective_name = ResolveEffectiveFileName(used_xuid, data.title_id, data.content_type,
++                                                 data.file_name());
++  auto package_path = ResolvePackageRoot(
++                          data.content_type == XContentType::kMarketplaceContent ? 0 : used_xuid,
++                          data.content_type, data.title_id) /
++                      rex::to_path(effective_name);
+   auto header_path =
+-      ResolvePackageHeaderPath(data.file_name(), used_xuid, data.title_id, data.content_type);
++      ResolvePackageHeaderPath(effective_name, used_xuid, data.title_id, data.content_type);
+ 
+   std::error_code ec;
+   auto dir_removed = std::filesystem::remove_all(package_path, ec);
