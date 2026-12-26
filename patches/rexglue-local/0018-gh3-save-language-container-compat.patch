@@ -1,8 +1,8 @@
-diff --git ab/include/rex/system/xam/gh3_save_compat.h bb/include/rex/system/xam/gh3_save_compat.h
+diff --git a/include/rex/system/xam/gh3_save_compat.h b/include/rex/system/xam/gh3_save_compat.h
 new file mode 100644
 index 0000000..064e31a
 --- /dev/null
-+++ bb/include/rex/system/xam/gh3_save_compat.h
++++ b/include/rex/system/xam/gh3_save_compat.h
 @@ -0,0 +1,202 @@
 +#pragma once
 +
