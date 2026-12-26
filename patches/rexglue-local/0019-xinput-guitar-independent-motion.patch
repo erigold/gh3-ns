@@ -1,0 +1,199 @@
+diff --git a/include/rex/input/switch/guitar_motion_sensor.h b/include/rex/input/switch/guitar_motion_sensor.h
+index e83c355..1cea70f 100644
+--- a/include/rex/input/switch/guitar_motion_sensor.h
++++ b/include/rex/input/switch/guitar_motion_sensor.h
+@@ -228,23 +228,36 @@ class PhysicalGuitarTilt {
+ 
+ class SyntheticDualGuitarMotion {
+  public:
+-  explicit SyntheticDualGuitarMotion(double star_power_deg, GuitarMotionRange whammy)
++  explicit SyntheticDualGuitarMotion(double star_power_deg, GuitarMotionRange whammy,
++                                     bool enable_star_power = true, bool enable_whammy = true)
+       : left_({5.0, star_power_deg}, GuitarMotionAxis::kX, false, GuitarMotionGesture::kStarPower),
+-        right_(whammy, GuitarMotionAxis::kY, false, GuitarMotionGesture::kWhammy) {}
++        right_(whammy, GuitarMotionAxis::kY, false, GuitarMotionGesture::kWhammy),
++        enable_star_power_(enable_star_power),
++        enable_whammy_(enable_whammy) {}
+ 
+   GuitarMotionOutput Update(const X_INPUT_GAMEPAD& raw, uint64_t now_ns) {
++    if (!enable_star_power_ && !enable_whammy_) {
++      return {};
++    }
+     auto samples = source_.SampleFromGamepad(raw, now_ns);
+     // The synthetic provider knows its neutral pose. Wait for it before
+     // calibrating so a stick held at launch cannot become the rest reference.
+-    if (!left_.calibrated() && std::abs(GuitarMotionCarrierToDegrees(raw.thumb_ly)) > 1.0f) {
+-      samples.left.attributes = 0;
++    if (enable_star_power_) {
++      if (!left_.calibrated() && std::abs(GuitarMotionCarrierToDegrees(raw.thumb_ly)) > 1.0f) {
++        samples.left.attributes = 0;
++      }
++      left_.Update(samples.left, now_ns);
+     }
+-    if (!right_.calibrated() && std::abs(GuitarMotionCarrierToDegrees(raw.thumb_lx)) > 1.0f) {
+-      samples.right.attributes = 0;
++    if (enable_whammy_) {
++      if (!right_.calibrated() && std::abs(GuitarMotionCarrierToDegrees(raw.thumb_lx)) > 1.0f) {
++        samples.right.attributes = 0;
++      }
++      right_.Update(samples.right, now_ns);
+     }
+-    left_.Update(samples.left, now_ns);
+-    right_.Update(samples.right, now_ns);
+-    return {left_.Ry(now_ns), right_.Whammy(now_ns)};
++    return {
++        enable_star_power_ ? left_.Ry(now_ns) : kGuitarAltRestRy,
++        enable_whammy_ ? right_.Whammy(now_ns) : int16_t{0},
++    };
+   }
+ 
+   void Reset() {
+@@ -257,6 +270,8 @@ class SyntheticDualGuitarMotion {
+   SyntheticDualJoyConSource source_;
+   PhysicalGuitarTilt left_;
+   PhysicalGuitarTilt right_;
++  bool enable_star_power_ = true;
++  bool enable_whammy_ = true;
+ };
+ 
+ }  // namespace rex::input::nx
+diff --git a/include/rex/input/switch/switch_input_driver.h b/include/rex/input/switch/switch_input_driver.h
+index 4ae0c7e..d0f2858 100644
+--- a/include/rex/input/switch/switch_input_driver.h
++++ b/include/rex/input/switch/switch_input_driver.h
+@@ -33,6 +33,8 @@ struct GuitarMotionOptions {
+   bool invert;
+   bool right_invert;
+   bool trace;
++  bool enable_star_power = true;
++  bool enable_whammy = true;
+ };
+ 
+ // Polls the pads directly from HID shared memory on the calling guest thread.
+diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
+index f2f80f1..aaba63e 100644
+--- a/src/input/input_system.cpp
++++ b/src/input/input_system.cpp
+@@ -52,6 +52,12 @@ REXCVAR_DEFINE_BOOL(input_guitar_motion_dual_synthetic, false, "Input",
+ REXCVAR_DEFINE_BOOL(input_guitar_motion_physical, false, "Input",
+                    "Use Switch motion for guitar tilt and detached right Joy-Con Whammy")
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_BOOL(input_guitar_motion_physical_whammy, true, "Input",
++                   "Enable detached right Joy-Con motion Whammy when guitar motion is active")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_BOOL(input_guitar_motion_physical_star_power, true, "Input",
++                   "Enable detached left Joy-Con motion Star Power tilt when guitar motion is active")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+ REXCVAR_DEFINE_STRING(input_guitar_motion_physical_source, "auto", "Input",
+                      "Physical guitar sensor source: auto, handheld, or assigned player")
+     .allowed({"auto", "handheld", "player"})
+@@ -166,8 +172,10 @@ int16_t SyntheticGuitarRy(int16_t carrier, bool trace) {
+ 
+ GuitarMotionOutput ReadDualSyntheticMotion(const X_INPUT_GAMEPAD* raw, bool trace) {
+   static std::mutex mutex;
+-  static nx::SyntheticDualGuitarMotion motion(REXCVAR_GET(input_guitar_motion_star_power_deg),
+-                                              WhammyRange());
++  static nx::SyntheticDualGuitarMotion motion(
++      REXCVAR_GET(input_guitar_motion_star_power_deg), WhammyRange(),
++      REXCVAR_GET(input_guitar_motion_physical_star_power),
++      REXCVAR_GET(input_guitar_motion_physical_whammy));
+   static uint32_t last_output = UINT32_MAX;
+   std::unique_lock lock(mutex, std::try_to_lock);
+   if (!lock.owns_lock()) {
+@@ -569,23 +577,34 @@ std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
+           REXLOG_WARN("guitar-motion: multiple providers requested; motion disabled");
+         }
+         if (ConfiguredGuitarMotion(guitar) == GuitarMotionMode::kPhysical) {
+-          const auto source = REXCVAR_GET(input_guitar_motion_physical_source);
+-          const double whammy_full = REXCVAR_GET(input_guitar_motion_physical_whammy_full_deg);
+-          const double whammy_dead =
+-              std::min<double>(REXCVAR_GET(input_guitar_motion_whammy_dead_deg), whammy_full - 5.0);
+-          using Source = nx::GuitarMotionSource;
+-          switch_driver->StartGuitarMotion({
+-              source == "handheld" ? Source::kHandheld :
+-              source == "player" ? Source::kPlayer : Source::kAuto,
+-              REXCVAR_GET(input_guitar_motion_start_deg),
+-              REXCVAR_GET(input_guitar_motion_full_deg),
+-              REXCVAR_GET(input_guitar_motion_physical_star_power_deg),
+-              {whammy_dead, whammy_full},
+-              MotionAxis(REXCVAR_GET(input_guitar_motion_physical_axis)),
+-              MotionAxis(REXCVAR_GET(input_guitar_motion_physical_right_axis)),
+-              REXCVAR_GET(input_guitar_motion_physical_invert),
+-              REXCVAR_GET(input_guitar_motion_physical_right_invert),
+-              REXCVAR_GET(input_guitar_motion_physical_trace)});
++          const bool enable_star_power = REXCVAR_GET(input_guitar_motion_physical_star_power);
++          const bool enable_whammy = REXCVAR_GET(input_guitar_motion_physical_whammy);
++          if (!enable_star_power && !enable_whammy) {
++            REXLOG_INFO("guitar-motion: physical motion disabled by independent channel flags "
++                        "(star_power=false, whammy=false)");
++          } else {
++            const auto source = REXCVAR_GET(input_guitar_motion_physical_source);
++            const double whammy_full = REXCVAR_GET(input_guitar_motion_physical_whammy_full_deg);
++            const double whammy_dead =
++                std::min<double>(REXCVAR_GET(input_guitar_motion_whammy_dead_deg), whammy_full - 5.0);
++            using Source = nx::GuitarMotionSource;
++            REXLOG_INFO("guitar-motion: physical channels enabled (star_power={}, whammy={})",
++                        enable_star_power, enable_whammy);
++            switch_driver->StartGuitarMotion({
++                source == "handheld" ? Source::kHandheld :
++                source == "player" ? Source::kPlayer : Source::kAuto,
++                REXCVAR_GET(input_guitar_motion_start_deg),
++                REXCVAR_GET(input_guitar_motion_full_deg),
++                REXCVAR_GET(input_guitar_motion_physical_star_power_deg),
++                {whammy_dead, whammy_full},
++                MotionAxis(REXCVAR_GET(input_guitar_motion_physical_axis)),
++                MotionAxis(REXCVAR_GET(input_guitar_motion_physical_right_axis)),
++                REXCVAR_GET(input_guitar_motion_physical_invert),
++                REXCVAR_GET(input_guitar_motion_physical_right_invert),
++                REXCVAR_GET(input_guitar_motion_physical_trace),
++                enable_star_power,
++                enable_whammy});
++          }
+         }
+         input->AddDriver(std::move(switch_driver));
+       }
+diff --git a/src/input/switch/switch_input_driver.cpp b/src/input/switch/switch_input_driver.cpp
+index 9057445..3f6dd6a 100644
+--- a/src/input/switch/switch_input_driver.cpp
++++ b/src/input/switch/switch_input_driver.cpp
+@@ -257,9 +257,12 @@ class SwitchInputDriver::GuitarMotionWorker {
+       return {};
+     }
+     return {
+-        now - left_ns <= kGuitarSensorMaxAgeNs ? static_cast<int16_t>(output & 0xffff)
+-                                              : kGuitarAltRestRy,
+-        now - right_ns <= kGuitarSensorMaxAgeNs ? static_cast<int16_t>(output >> 16) : int16_t{0},
++        (options_.enable_star_power && now - left_ns <= kGuitarSensorMaxAgeNs)
++            ? static_cast<int16_t>(output & 0xffff)
++            : kGuitarAltRestRy,
++        (options_.enable_whammy && now - right_ns <= kGuitarSensorMaxAgeNs)
++            ? static_cast<int16_t>(output >> 16)
++            : int16_t{0},
+     };
+   }
+ 
+@@ -398,14 +401,19 @@ class SwitchInputDriver::GuitarMotionWorker {
+           hidGetNpadStatesJoyDual(id, &pad, 1);
+         }
+         const auto now = Now();
+-        PollChannel(left, id, style, 0, !dual || (pad.attributes & HidNpadAttribute_IsLeftConnected),
+-                    now);
+-        if (dual) {
++        if (options_.enable_star_power) {
++          PollChannel(left, id, style, 0,
++                      !dual || (pad.attributes & HidNpadAttribute_IsLeftConnected), now);
++        }
++        if (dual && options_.enable_whammy) {
+           PollChannel(right, id, style, 1, pad.attributes & HidNpadAttribute_IsRightConnected, now);
+         }
+         const auto published_at = Now();
+-        Publish(source, {left.tilt.Ry(published_at), dual ? right.tilt.Whammy(published_at) : int16_t{0}},
+-                left.tilt.last_sample_ns(), dual ? right.tilt.last_sample_ns() : 0);
++        Publish(source,
++                {options_.enable_star_power ? left.tilt.Ry(published_at) : kGuitarAltRestRy,
++                 (dual && options_.enable_whammy) ? right.tilt.Whammy(published_at) : int16_t{0}},
++                options_.enable_star_power ? left.tilt.last_sample_ns() : 0,
++                (dual && options_.enable_whammy) ? right.tilt.last_sample_ns() : 0);
+       }
+       svcSleepThread(source ? 16'000'000 : 50'000'000);
+     }
