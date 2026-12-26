@@ -20,6 +20,7 @@ if(GH3_RUNTIME_OPEN_ONLY)
     add_subdirectory("${REXSDK_DIR}" rexglue-sdk)
     add_library(gh3_runtime_open STATIC
         src/main.cpp
+        src/achievements_names.cpp
         src/custom_songs.cpp
         src/switch_audio_probe.cpp
         src/switch_dsp_reverb.cpp
@@ -123,6 +124,7 @@ endif()
 # --whole-archive), então o renderer nativo e a GPU emulada linkam direto nele; não existe a
 # cópia OBJECT gh3_gpu_xenos do build do Mac.
 add_executable(gh3 src/main.cpp
+    src/achievements_names.cpp
     src/custom_songs.cpp
     src/switch_audio_probe.cpp
     src/switch_dsp_reverb.cpp

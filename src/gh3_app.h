@@ -17,6 +17,7 @@
 #include <spdlog/details/null_mutex.h>
 #include <spdlog/sinks/base_sink.h>
 
+#include "achievements_names.h"
 #include "custom_songs.h"
 #include "dump_gate.h"
 #include "frame_stats.h"
@@ -113,6 +114,16 @@ class Gh3App : public rex::ReXApp {
       } else if (cs.packages_scanned > 0 || cs.cache_removed) {
         REXLOG_INFO("custom_songs: {} DLC package(s), {} merged song(s) (rebuilt={}, removed={})",
                     cs.packages_scanned, cs.songs_merged, cs.cache_rebuilt, cs.cache_removed);
+      }
+    }
+    {
+      const auto an = gh3::achievements_names::SyncNames(runtime());
+      if (!an.error.empty()) {
+        REXLOG_WARN("achievements_names: export skipped ({})", an.error);
+      } else {
+        REXLOG_INFO("achievements_names: {} achievement(s), {} language(s) (written={}, unchanged={}, {:.2f} ms)",
+                    an.achievement_count, an.language_count, an.written, an.skipped_unchanged,
+                    an.elapsed_ms);
       }
     }
     parity_capture_.Start(runtime());
