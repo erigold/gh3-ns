@@ -84,4 +84,9 @@ inline bool Store(const std::filesystem::path& dir, uint64_t key, const std::vec
   return !error;
 }
 
+inline void Remove(const std::filesystem::path& dir, uint64_t key) {
+  std::error_code error;
+  std::filesystem::remove(dir / FileName(key), error);
+}
+
 }  // namespace gh3::native::spirv_cache

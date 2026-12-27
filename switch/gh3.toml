@@ -73,6 +73,9 @@ gh3_native_spirv_opt = true
 gh3_native_shader_simplify = true
 # Compila no primeiro uso para desenhar a pista e as notas desde o início, mesmo com cache vazio.
 gh3_native_async_pipelines = false
+# Phase 8.1: mantém boot/menus/carregamento síncronos e arma compilação assíncrona isolada no
+# núcleo 2 + persistência diferida durante gameplay 3D estável (evita travamentos no Star Power).
+gh3_native_async_gameplay_pipelines = true
 # Pré-aquecimento completo dos pipelines em cache no arranque (evita compilações tardias em jogo).
 gh3_native_pipeline_prewarm_incremental = false
 # Especializa o sinal de amostragem de texturas no tradutor SPIR-V (reduz custo dos shaders na GPU).

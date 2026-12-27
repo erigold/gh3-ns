@@ -75,6 +75,7 @@ extern "C" {
 #include "native_scene_dynamic.h"
 #include "native_scene_cas.h"
 #include "native_scene_upscale.h"
+#include "native_async_gate.h"
 #include "native_spirv_cache.h"
 #include "native_spirv_opt.h"
 #include "native_shader_simplify.h"
@@ -177,6 +178,33 @@ REXCVAR_DEFINE_BOOL(gh3_native_direct_shadow_depth, true, "GH3",
 REXCVAR_DEFINE_BOOL(gh3_native_async_pipelines, true, "GH3",
                     "Native renderer: compile new pipelines on a worker thread and skip the "
                     "draws that need them until they are ready, instead of stalling the frame");
+REXCVAR_DEFINE_BOOL(gh3_native_async_gameplay_pipelines, true, "GH3",
+                    "Phase 8.1: keep boot/menu/loading scene bursts synchronous so the highway "
+                    "and notes are visible from frame 1, then arm Core-2-isolated async "
+                    "compilation and deferred SD cache persistence during steady 3D gameplay");
+#if defined(__SWITCH__)
+namespace {
+inline uint64_t NativeMonotonicTickNs() { return armTicksToNs(armGetSystemTick()); }
+inline void ConfigureBackgroundWorker(const char* name) {
+  // Horizon OS caps application thread priority at 0x3B (0x3D/0x3F return InvalidPriority and
+  // silently leave the thread at 0x3B across all 3 cores). Pin background shader/pipeline/cache
+  // workers to Core 2 (the GPU ring core, where GPU ring native runs at higher priority 0x2C
+  // using ~25% CPU), keeping Cores 0 and 1 uncontested for Main XThread and guest audio streaming.
+  const Result prio_rc = svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3B);
+  const Result mask_rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, 2, 1u << 2);
+  REXLOG_INFO("[native] {}: prio 0x3B (rc={:08X}), core 2 mask 0x4 (rc={:08X})", name,
+              uint32_t(prio_rc), uint32_t(mask_rc));
+}
+}  // namespace
+#else
+namespace {
+inline uint64_t NativeMonotonicTickNs() {
+  return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch())
+                      .count());
+}
+}  // namespace
+#endif
 #if defined(__SWITCH__)
 REXCVAR_DEFINE_STRING(gh3_swap_capture_path, "", "GH3",
                       "Captura binária de swaps para exportar após gameplay");
@@ -1761,9 +1789,24 @@ struct Renderer::Impl {
   bool EnsureTranslated(VulkanShader::VulkanTranslation* translation, bool* pending_out);
   // T35: VkShaderModule do shader, otimizado pelo spirv-opt quando a cvar está ligada. Criado uma
   // vez por tradução (não por quadro); em falha cai no módulo original do SDK.
-  VkShaderModule ShaderModuleFor(VulkanShader::VulkanTranslation* translation);
+  VkShaderModule ShaderModuleFor(VulkanShader::VulkanTranslation* translation,
+                                 bool from_worker = false);
   void DrainTranslations();
   void TranslationThread();
+  // Serializes heavy background compiler passes (spirv-opt and NVK/NAK pipeline compilation) on
+  // Core 2 so at most one compiler runs at a time, avoiding allocator lock contention and guest
+  // audio starvation during gameplay. Never acquired on the GPU ring thread.
+  std::mutex compile_worker_mutex;
+  struct PendingSpirvStore {
+    uint64_t key = 0;
+    std::vector<uint32_t> binary;
+  };
+  static constexpr size_t kMaxPendingSpirvStores = 256;
+  std::mutex pending_spirv_mutex;
+  std::vector<PendingSpirvStore> pending_spirv_stores;
+  std::atomic<size_t> pending_spirv_count{0};
+  void QueueSpirvStore(uint64_t key, std::vector<uint32_t> binary);
+  size_t WritePendingSpirvStoresSync();
   std::unique_ptr<SpirvShaderTranslator> worker_translator;
   // 1 = being translated on the worker, 2 = done.
   std::unordered_map<const void*, uint8_t> translation_state;
@@ -1773,6 +1816,8 @@ struct Renderer::Impl {
   std::deque<VulkanShader::VulkanTranslation*> translation_jobs;
   std::vector<VulkanShader::VulkanTranslation*> translations_done;
   std::atomic<uint32_t> translations_done_count{0};
+  std::atomic<uint32_t> translations_in_flight{0};
+  std::atomic<uint64_t> last_compile_tick_ns{0};
   bool translation_stop = false;
   // T35: módulos do spirv-opt por tradução (a tradução do SDK fica intacta para o fallback).
   std::mutex optimized_modules_mutex;
@@ -1808,6 +1853,18 @@ struct Renderer::Impl {
   std::vector<std::pair<uint64_t, VkPipeline>> pipelines_completed;
   std::atomic<uint32_t> pipelines_completed_count{0};
   bool pipeline_stop = false;
+  async_gate::Gate async_gate;
+  std::atomic<bool> async_gate_active{false};
+  std::atomic<uint64_t> current_frame_atomic{0};
+  uint32_t frame_sync_compiles = 0;
+  bool UseAsyncCompilation() const {
+    return REXCVAR_GET(gh3_native_async_pipelines) ||
+           (REXCVAR_GET(gh3_native_async_gameplay_pipelines) && async_gate.AsyncActive());
+  }
+  bool DeferCacheDiskWrites() const {
+    return REXCVAR_GET(gh3_native_async_gameplay_pipelines) &&
+           async_gate_active.load(std::memory_order_acquire);
+  }
 
   // F2.5: as chaves que já viraram pipeline, com o microcódigo dos shaders, para o prewarm da
   // próxima execução. O arquivo fica ao lado do cache do driver e tem a mesma versão dele.
@@ -2597,6 +2654,7 @@ void Renderer::Impl::Shutdown() {
     cache_writer_cv.notify_all();
     cache_writer_thread.join();
   } else {
+    WritePendingSpirvStoresSync();
     WritePrewarmManifestSync();
   }
   Submit();
@@ -2778,10 +2836,51 @@ const PipelineLayout* Renderer::Impl::GetPipelineLayout(uint32_t tex_vs, uint32_
   return &pipeline_layouts.emplace(key, layout).first->second;
 }
 
+void Renderer::Impl::QueueSpirvStore(uint64_t key, std::vector<uint32_t> binary) {
+  if (spirv_cache_dir.empty() || !key || binary.empty()) return;
+  bool queued = false;
+  {
+    std::lock_guard<std::mutex> lock(pending_spirv_mutex);
+    if (pending_spirv_stores.size() < kMaxPendingSpirvStores) {
+      pending_spirv_stores.push_back({key, std::move(binary)});
+      pending_spirv_count.store(pending_spirv_stores.size(), std::memory_order_relaxed);
+      queued = true;
+    }
+  }
+  if (!queued && spirv_cache::Store(spirv_cache_dir, key, binary)) {
+    spirv_cache_stores.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+size_t Renderer::Impl::WritePendingSpirvStoresSync() {
+  if (spirv_cache_dir.empty()) return 0;
+  std::vector<PendingSpirvStore> batch;
+  {
+    std::lock_guard<std::mutex> lock(pending_spirv_mutex);
+    if (pending_spirv_stores.empty()) return 0;
+    batch.swap(pending_spirv_stores);
+    pending_spirv_count.store(0, std::memory_order_relaxed);
+  }
+  size_t written = 0;
+  for (const PendingSpirvStore& item : batch) {
+    if (spirv_cache::Store(spirv_cache_dir, item.key, item.binary)) {
+      spirv_cache_stores.fetch_add(1, std::memory_order_relaxed);
+      ++written;
+    }
+#if defined(__SWITCH__)
+    if (DeferCacheDiskWrites()) {
+      svcSleepThread(2'000'000);
+    }
+#endif
+  }
+  return written;
+}
+
 // T35/T37: um módulo por tradução, criado uma vez (a simplificação e o otimizador custam caro,
 // nunca por quadro). A simplificação roda mesmo com o spirv-opt desligado: é ela que tira o
 // max(a,a) do caminho do driver na GPU.
-VkShaderModule Renderer::Impl::ShaderModuleFor(VulkanShader::VulkanTranslation* translation) {
+VkShaderModule Renderer::Impl::ShaderModuleFor(VulkanShader::VulkanTranslation* translation,
+                                               bool from_worker) {
   const bool simplify_shader = REXCVAR_GET(gh3_native_shader_simplify);
   const bool optimize_shader = REXCVAR_GET(gh3_native_spirv_opt);
   const bool fast_math = REXCVAR_GET(gh3_native_shader_fast_math);
@@ -2808,15 +2907,29 @@ VkShaderModule Renderer::Impl::ShaderModuleFor(VulkanShader::VulkanTranslation* 
           ? 0
           : spirv_cache::Key(binary, simplify_shader, optimize_shader, fast_math, implicit_lod);
   bool from_cache = false;
+  VkShaderModule module = VK_NULL_HANDLE;
   if (cache_key) {
     std::vector<uint32_t> cached;
     if (spirv_cache::Load(spirv_cache_dir, cache_key, &cached)) {
-      binary = std::move(cached);
-      changed = true;
-      from_cache = true;
-      spirv_cache_hits.fetch_add(1, std::memory_order_relaxed);
+      VkShaderModuleCreateInfo info = {};
+      info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+      info.codeSize = cached.size() * sizeof(uint32_t);
+      info.pCode = cached.data();
+      if (dfn().vkCreateShaderModule(vk, &info, nullptr, &module) == VK_SUCCESS &&
+          module != VK_NULL_HANDLE) {
+        spirv_cache_hits.fetch_add(1, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(optimized_modules_mutex);
+        optimized_shader_modules[translation] = module;
+        return module;
+      }
+      // Corrupt .spv on disk: remove it and fall through to re-optimize cleanly instead of
+      // falling back to unoptimized SPIR-V (which causes multi-second NVK compiles on Switch).
+      REXLOG_WARN("[native] spirv cache: corrupt module {:016x}, rebuilding", cache_key);
+      spirv_cache::Remove(spirv_cache_dir, cache_key);
+      module = VK_NULL_HANDLE;
     }
   }
+  const auto opt_t0 = std::chrono::steady_clock::now();
   if (!from_cache && (simplify_shader || fast_math || implicit_lod)) {
     const shader_simplify::Outcome outcome =
         shader_simplify::Simplify(binary, fast_math, implicit_lod);
@@ -2856,11 +2969,24 @@ VkShaderModule Renderer::Impl::ShaderModuleFor(VulkanShader::VulkanTranslation* 
       changed = true;
     }
   }
-  if (cache_key && changed && !from_cache &&
-      spirv_cache::Store(spirv_cache_dir, cache_key, binary)) {
-    spirv_cache_stores.fetch_add(1, std::memory_order_relaxed);
+  const double opt_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - opt_t0).count();
+  double store_ms = 0.0;
+  bool deferred_store = false;
+  if (cache_key && changed && !from_cache) {
+    if (DeferCacheDiskWrites()) {
+      QueueSpirvStore(cache_key, binary);
+      deferred_store = true;
+    } else {
+      const auto st_t0 = std::chrono::steady_clock::now();
+      if (spirv_cache::Store(spirv_cache_dir, cache_key, binary)) {
+        spirv_cache_stores.fetch_add(1, std::memory_order_relaxed);
+      }
+      store_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - st_t0)
+              .count();
+    }
   }
-  VkShaderModule module = VK_NULL_HANDLE;
   if (changed) {
     VkShaderModuleCreateInfo info = {};
     info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
@@ -2869,6 +2995,16 @@ VkShaderModule Renderer::Impl::ShaderModuleFor(VulkanShader::VulkanTranslation* 
     if (dfn().vkCreateShaderModule(vk, &info, nullptr, &module) != VK_SUCCESS) {
       module = VK_NULL_HANDLE;
     }
+  }
+  if (!from_cache) {
+    const char* stype =
+        translation->shader().type() == xenos::ShaderType::kVertex ? "vs" : "ps";
+    REXLOG_INFO(
+        "[native] shader event: hash={:016X} type={} mod={:016X} async={} opt_ms={:.2f} "
+        "store_ms={:.2f} deferred={} frame={} tick_ns={}",
+        translation->shader().ucode_data_hash(), stype, translation->modification(),
+        from_worker ? 1 : 0, opt_ms, store_ms, deferred_store ? 1 : 0,
+        current_frame_atomic.load(std::memory_order_relaxed), NativeMonotonicTickNs());
   }
   if (module == VK_NULL_HANDLE) {
     // Sem simplificação/otimização (ou o driver recusou o módulo): o original do tradutor, que o
@@ -2893,9 +3029,12 @@ bool Renderer::Impl::EnsureTranslated(VulkanShader::VulkanTranslation* translati
     if (!translation->shader().is_ucode_analyzed()) {
       translation->shader().AnalyzeUcode(disasm);
     }
-    if (!REXCVAR_GET(gh3_native_async_pipelines) || !translation_thread.joinable()) {
+    if (!UseAsyncCompilation() || !translation_thread.joinable()) {
+      ++frame_sync_compiles;
+      last_compile_tick_ns.store(NativeMonotonicTickNs(), std::memory_order_relaxed);
       bool ok = translator->TranslateAnalyzedShader(*translation);
-      if (ok) ShaderModuleFor(translation);
+      if (ok) ShaderModuleFor(translation, false);
+      last_compile_tick_ns.store(NativeMonotonicTickNs(), std::memory_order_relaxed);
       ++stats().shaders_translated;
       translation_state[translation] = 2;
       if (!ok) {
@@ -2905,6 +3044,8 @@ bool Renderer::Impl::EnsureTranslated(VulkanShader::VulkanTranslation* translati
       }
     } else {
       translation_state[translation] = 1;
+      translations_in_flight.fetch_add(1, std::memory_order_relaxed);
+      last_compile_tick_ns.store(NativeMonotonicTickNs(), std::memory_order_relaxed);
       {
         std::lock_guard<std::mutex> lock(translation_mutex);
         translation_jobs.push_back(translation);
@@ -2917,7 +3058,7 @@ bool Renderer::Impl::EnsureTranslated(VulkanShader::VulkanTranslation* translati
     *pending_out = true;
     return false;
   }
-  return translation->is_valid() && ShaderModuleFor(translation) != VK_NULL_HANDLE;
+  return translation->is_valid() && ShaderModuleFor(translation, false) != VK_NULL_HANDLE;
 }
 
 void Renderer::Impl::DrainTranslations() {
@@ -2933,12 +3074,13 @@ void Renderer::Impl::DrainTranslations() {
   for (auto* t : done) {
     translation_state[t] = 2;
     ++stats().shaders_translated;
+    translations_in_flight.fetch_sub(1, std::memory_order_relaxed);
   }
 }
 
 void Renderer::Impl::TranslationThread() {
 #if defined(__SWITCH__)
-  svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3D);
+  ConfigureBackgroundWorker("translation_thread");
 #endif
   while (true) {
     VulkanShader::VulkanTranslation* translation;
@@ -2949,15 +3091,27 @@ void Renderer::Impl::TranslationThread() {
       translation = translation_jobs.front();
       translation_jobs.pop_front();
     }
-    if (worker_translator->TranslateAnalyzedShader(*translation)) {
-      ShaderModuleFor(translation);
-    } else {
-      REXLOG_ERROR("[native] Shader {:016X} did not translate",
-                   translation->shader().ucode_data_hash());
+    {
+      std::lock_guard<std::mutex> compile_lock(compile_worker_mutex);
+      last_compile_tick_ns.store(NativeMonotonicTickNs(), std::memory_order_relaxed);
+      if (worker_translator->TranslateAnalyzedShader(*translation)) {
+        ShaderModuleFor(translation, true);
+      } else {
+        REXLOG_ERROR("[native] Shader {:016X} did not translate",
+                     translation->shader().ucode_data_hash());
+      }
+      last_compile_tick_ns.store(NativeMonotonicTickNs(), std::memory_order_relaxed);
     }
-    std::lock_guard<std::mutex> lock(translation_mutex);
-    translations_done.push_back(translation);
-    translations_done_count.fetch_add(1, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lock(translation_mutex);
+      translations_done.push_back(translation);
+      translations_done_count.fetch_add(1, std::memory_order_release);
+    }
+#if defined(__SWITCH__)
+    if (DeferCacheDiskWrites()) {
+      svcSleepThread(2'000'000);
+    }
+#endif
   }
 }
 
@@ -2980,17 +3134,18 @@ VkPipeline Renderer::Impl::GetPipeline(const PipelineKey& key,
   PipelineJob job;
   job.hash = hash;
   job.key = key;
-  job.vertex = ShaderModuleFor(vs);
-  job.pixel = ps ? ShaderModuleFor(ps) : VK_NULL_HANDLE;
+  job.vertex = ShaderModuleFor(vs, false);
+  job.pixel = ps ? ShaderModuleFor(ps, false) : VK_NULL_HANDLE;
   job.geometry = geometry;
   job.layout = layout;
   if (job.vertex) {
     RecordPipeline(hash, key, vs, ps);
   }
-  if (REXCVAR_GET(gh3_native_async_pipelines) && pipeline_thread.joinable()) {
+  if (UseAsyncCompilation() && pipeline_thread.joinable()) {
     // Compiled on the worker. Until it is ready the draws that need it are
     // skipped, a frame or two of missing objects instead of a frozen frame.
     pending_pipelines.insert(hash);
+    last_compile_tick_ns.store(NativeMonotonicTickNs(), std::memory_order_relaxed);
     {
       std::lock_guard<std::mutex> lock(pipeline_mutex);
       pipeline_jobs.push_back(job);
@@ -2999,7 +3154,18 @@ VkPipeline Renderer::Impl::GetPipeline(const PipelineKey& key,
     *pending_out = true;
     return VK_NULL_HANDLE;
   }
+  ++frame_sync_compiles;
+  last_compile_tick_ns.store(NativeMonotonicTickNs(), std::memory_order_relaxed);
+  const auto pl_t0 = std::chrono::steady_clock::now();
   VkPipeline pipeline = CreatePipeline(job);
+  last_compile_tick_ns.store(NativeMonotonicTickNs(), std::memory_order_relaxed);
+  const double create_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pl_t0).count();
+  REXLOG_INFO(
+      "[native] pipeline event: hash={:016X} vs={:016X} ps={:016X} async=0 blend={:08X} "
+      "depth_w={} create_ms={:.2f} ok={} frame={} tick_ns={}",
+      hash, key.vs_hash, key.ps_hash, key.blend[0], key.depth_write ? 1 : 0, create_ms,
+      pipeline != VK_NULL_HANDLE ? 1 : 0, frame, NativeMonotonicTickNs());
   if (pipeline) {
     ++stats().pipelines_created;
     last_pipeline_time = std::chrono::steady_clock::now();
@@ -3037,9 +3203,7 @@ void Renderer::Impl::DrainCompletedPipelines() {
 
 void Renderer::Impl::PipelineThread() {
 #if defined(__SWITCH__)
-  // Below the game's threads and the ring: compiling is never urgent enough
-  // to take a core from them.
-  svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3F);
+  ConfigureBackgroundWorker("pipeline_thread");
 #endif
   while (true) {
     PipelineJob job;
@@ -3052,10 +3216,34 @@ void Renderer::Impl::PipelineThread() {
       job = pipeline_jobs.front();
       pipeline_jobs.pop_front();
     }
-    VkPipeline pipeline = CreatePipeline(job);
-    std::lock_guard<std::mutex> lock(pipeline_mutex);
-    pipelines_completed.emplace_back(job.hash, pipeline);
-    pipelines_completed_count.fetch_add(1, std::memory_order_release);
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    double create_ms = 0.0;
+    {
+      std::lock_guard<std::mutex> compile_lock(compile_worker_mutex);
+      last_compile_tick_ns.store(NativeMonotonicTickNs(), std::memory_order_relaxed);
+      const auto pl_t0 = std::chrono::steady_clock::now();
+      pipeline = CreatePipeline(job);
+      last_compile_tick_ns.store(NativeMonotonicTickNs(), std::memory_order_relaxed);
+      create_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pl_t0)
+              .count();
+    }
+    REXLOG_INFO(
+        "[native] pipeline event: hash={:016X} vs={:016X} ps={:016X} async=1 blend={:08X} "
+        "depth_w={} create_ms={:.2f} ok={} frame={} tick_ns={}",
+        job.hash, job.key.vs_hash, job.key.ps_hash, job.key.blend[0],
+        job.key.depth_write ? 1 : 0, create_ms, pipeline != VK_NULL_HANDLE ? 1 : 0,
+        current_frame_atomic.load(std::memory_order_relaxed), NativeMonotonicTickNs());
+    {
+      std::lock_guard<std::mutex> lock(pipeline_mutex);
+      pipelines_completed.emplace_back(job.hash, pipeline);
+      pipelines_completed_count.fetch_add(1, std::memory_order_release);
+    }
+#if defined(__SWITCH__)
+    if (DeferCacheDiskWrites()) {
+      svcSleepThread(2'000'000);
+    }
+#endif
   }
 }
 
@@ -6747,22 +6935,59 @@ void Renderer::Impl::Swap(rex::ui::Presenter* presenter, uint32_t frontbuffer, u
   last_swap_time = now;
   at_last_swap = stats();
   at_last_swap.textures_uploaded = textures.stats().uploads;
-  // Save the driver's pipeline cache once new pipelines stop appearing for a
-  // while, completely off this thread (the persistent cache_writer_thread runs
-  // Serialize, vkGetPipelineCacheData, and SD writes asynchronously).
-  if (!driver_cache_path.empty() && stats().pipelines_created != pipelines_at_last_save &&
-      now - last_pipeline_time > std::chrono::seconds(5) &&
-      !cache_writer_busy.load(std::memory_order_relaxed)) {
-    pipelines_at_last_save = stats().pipelines_created;
-    last_prewarm_save = now;
-    RequestCacheSave(true, true);
+  // Update hybrid gameplay async gate before cache-save checks so SD writes are deferred while
+  // gameplay is active and flushed immediately when gameplay ends (results/pause/loading/menu).
+  bool gate_just_disarmed = false;
+  if (REXCVAR_GET(gh3_native_async_gameplay_pipelines) &&
+      !REXCVAR_GET(gh3_native_async_pipelines)) {
+    const bool was_armed = async_gate.AsyncActive();
+    async_gate.OnSwap(frame_draw_count, frame_sync_compiles);
+    async_gate_active.store(async_gate.AsyncActive(), std::memory_order_release);
+    if (async_gate.AsyncActive() != was_armed) {
+      REXLOG_INFO("[native] async gameplay gate: {} (frame {}, draws {}, tick_ns {})",
+                  async_gate.AsyncActive() ? "armed" : "disarmed", frame, frame_draw_count,
+                  NativeMonotonicTickNs());
+      gate_just_disarmed = was_armed && !async_gate.AsyncActive();
+    }
+  } else {
+    async_gate.Reset();
+    async_gate_active.store(false, std::memory_order_release);
   }
-  // F2.5: o arquivo de prewarm é pequeno (dezenas de KB) e pode ser gravado a cada 10 s, para uma
-  // saída sem Shutdown não perder o que foi compilado.
-  if (!prewarm_path.empty() && !cache_writer_busy.load(std::memory_order_relaxed) &&
-      prewarm_entry_count.load(std::memory_order_relaxed) !=
-          prewarm_saved_count.load(std::memory_order_relaxed) &&
-      now - last_prewarm_save > std::chrono::seconds(10)) {
+  frame_sync_compiles = 0;
+
+  const bool defer_sd = DeferCacheDiskWrites();
+  const bool has_pending_spirv = pending_spirv_count.load(std::memory_order_relaxed) > 0;
+  const bool has_new_pipelines =
+      !driver_cache_path.empty() && stats().pipelines_created != pipelines_at_last_save;
+  const bool has_new_prewarm = !prewarm_path.empty() &&
+                               prewarm_entry_count.load(std::memory_order_relaxed) !=
+                                   prewarm_saved_count.load(std::memory_order_relaxed);
+  const uint64_t now_tick_ns = NativeMonotonicTickNs();
+  const uint64_t last_compile_ns = last_compile_tick_ns.load(std::memory_order_relaxed);
+  const uint64_t quiet_ns = defer_sd ? 15'000'000'000ULL : 5'000'000'000ULL;
+  const bool workers_idle =
+      pending_pipelines.empty() && translations_in_flight.load(std::memory_order_relaxed) == 0;
+  const bool compile_quiet =
+      workers_idle && (now_tick_ns >= last_compile_ns) &&
+      (now_tick_ns - last_compile_ns > quiet_ns) &&
+      (now - last_pipeline_time > (defer_sd ? std::chrono::seconds(15) : std::chrono::seconds(5)));
+  if (gate_just_disarmed && !cache_writer_busy.load(std::memory_order_relaxed) &&
+      (has_pending_spirv || has_new_pipelines || has_new_prewarm)) {
+    if (has_new_pipelines) pipelines_at_last_save = stats().pipelines_created;
+    last_prewarm_save = now;
+    RequestCacheSave(true, has_new_pipelines);
+  } else if (!cache_writer_busy.load(std::memory_order_relaxed) &&
+             (has_new_pipelines || (defer_sd && (has_pending_spirv || has_new_prewarm))) &&
+             compile_quiet) {
+    // Flush deferred SPIR-V, prewarm manifest, and VkPipelineCache on Core 2 only after ALL
+    // shader/pipeline workers have been idle and quiet (15 s during gameplay, 5 s outside) so
+    // SD writes never overlap a Star Power compile burst yet still persist before HOME exit.
+    if (has_new_pipelines) pipelines_at_last_save = stats().pipelines_created;
+    last_prewarm_save = now;
+    RequestCacheSave(true, has_new_pipelines);
+  } else if (!defer_sd && !cache_writer_busy.load(std::memory_order_relaxed) &&
+             (has_new_prewarm || has_pending_spirv) &&
+             now - last_prewarm_save > std::chrono::seconds(10)) {
     last_prewarm_save = now;
     RequestCacheSave(true, false);
   }
@@ -6782,6 +7007,7 @@ void Renderer::Impl::Swap(rex::ui::Presenter* presenter, uint32_t frontbuffer, u
   frame_upload_wait_ns = frame_fence_wait_ns = frame_drain_wait_ns = frame_texture_ns = 0;
   frame_draw_count = 0;
   ++frame;
+  current_frame_atomic.store(frame, std::memory_order_relaxed);
   const uint32_t profile_every = std::max(1u, REXCVAR_GET(gh3_native_gpu_profile_every));
   profile_frame = profile_pool && frame % profile_every == 0;
   PollCompleted();
@@ -7129,7 +7355,7 @@ void Renderer::Impl::WriteDriverCacheSync() {
 
 void Renderer::Impl::CacheWriterThread() {
 #if defined(__SWITCH__)
-  svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3D);
+  ConfigureBackgroundWorker("cache_writer_thread");
 #endif
   while (true) {
     bool do_prewarm = false;
@@ -7147,11 +7373,25 @@ void Renderer::Impl::CacheWriterThread() {
       stopping = cache_writer_stop;
     }
     cache_writer_busy.store(true, std::memory_order_relaxed);
+    const auto flush_t0 = std::chrono::steady_clock::now();
+    const size_t spirv_written = WritePendingSpirvStoresSync();
+    const size_t prev_prewarm = prewarm_saved_size;
+    const size_t prev_driver = driver_cache_saved_size;
     if (do_prewarm) {
       WritePrewarmManifestSync();
     }
     if (do_driver) {
       WriteDriverCacheSync();
+    }
+    const double flush_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - flush_t0)
+            .count();
+    if (spirv_written > 0 || prewarm_saved_size != prev_prewarm ||
+        driver_cache_saved_size != prev_driver) {
+      REXLOG_INFO(
+          "[native] cache flush: spirv={} prewarm_entries={} driver_kb={} ms={:.1f} tick_ns={}",
+          spirv_written, prewarm_saved_count.load(std::memory_order_relaxed),
+          driver_cache_saved_size >> 10, flush_ms, NativeMonotonicTickNs());
     }
     cache_writer_busy.store(false, std::memory_order_relaxed);
     if (stopping) {
@@ -7229,7 +7469,11 @@ void Renderer::InitializeDriverCache(const std::filesystem::path& cache_root,
   REXLOG_INFO("[native] Driver pipeline cache: {} KB loaded from {}", data.size() >> 10,
               im.driver_cache_path.string());
   // F2.5: recria os pipelines vistos na execução anterior antes de o jogo começar a desenhar.
+  const auto prewarm_t0 = std::chrono::steady_clock::now();
   im.PrewarmPipelines(cache_version);
+  const double prewarm_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prewarm_t0)
+          .count();
   const prewarm::Stats& stats = im.prewarm_stats;
   if (!REXCVAR_GET(gh3_native_pipeline_prewarm)) {
     REXLOG_INFO("[native] pipeline prewarm: off (gh3_native_pipeline_prewarm=false)");
@@ -7237,6 +7481,8 @@ void Renderer::InitializeDriverCache(const std::filesystem::path& cache_root,
     // No modo incremental a fila já foi logada por PrewarmPipelines; esta linha (com o "of N from
     // the cache") só faz sentido quando o prewarm inteiro rodou aqui.
     REXLOG_INFO("[native] {}", stats.Line());
+    REXLOG_INFO("[native] pipeline prewarm elapsed: {:.1f} ms (tick_ns={})", prewarm_ms,
+                NativeMonotonicTickNs());
   }
   if (!im.cache_writer_thread.joinable()) {
     im.cache_writer_stop = false;
