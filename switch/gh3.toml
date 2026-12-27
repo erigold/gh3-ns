@@ -94,10 +94,22 @@ gh3_guest_waits_stats = false
 # (src/switch_apm.h).
 gh3_switch_gpu_boost = true
 
-# Detached Joy-Con motion is opt-in. Angles are relative to the calibrated rest pose.
-# Uncomment both flags to enable it. Restart GH3 after changing the settings.
-# input_guitar_alt = true
-# input_guitar_motion_physical = true
+# Control Mode & Detached Joy-Con Motion (Phase 8.2). Restart GH3 after changing settings.
+# - Control Mode:
+#     input_guitar_alt = false  -> Controller (default traditional gamepad mode)
+#     input_guitar_alt = true   -> Guitar / Strumming (D-Pad Down/Up strum + A/B/Y/X/L frets)
+# - Independent Joy-Con motion (requires input_guitar_alt = true and input_guitar_motion_physical = true):
+#     input_guitar_motion_physical_whammy = true|false
+#     input_guitar_motion_physical_star_power = true|false
+# - Motion sensitivity multipliers (float, range 0.50 .. 2.00, default 1.00; higher = easier activation):
+#     input_guitar_motion_whammy_sensitivity = 1.00
+#     input_guitar_motion_star_power_sensitivity = 1.00
+# input_guitar_alt = false
+# input_guitar_motion_physical = false
+# input_guitar_motion_physical_whammy = true
+# input_guitar_motion_physical_star_power = true
+input_guitar_motion_whammy_sensitivity = 1.0
+input_guitar_motion_star_power_sensitivity = 1.0
 input_guitar_motion_physical_star_power_deg = 25.0
 input_guitar_motion_physical_whammy_full_deg = 30.0
 

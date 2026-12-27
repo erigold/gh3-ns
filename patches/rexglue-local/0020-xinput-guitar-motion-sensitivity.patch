@@ -1,0 +1,217 @@
+diff --git a/include/rex/input/guitar_motion.h b/include/rex/input/guitar_motion.h
+index a3b7248..53a5a25 100644
+--- a/include/rex/input/guitar_motion.h
++++ b/include/rex/input/guitar_motion.h
+@@ -58,6 +58,66 @@ inline int16_t GuitarWhammyCarrierFromDegrees(double degrees, GuitarMotionRange
+   return static_cast<int16_t>(std::lround(travel * 32767));
+ }
+ 
++constexpr double kGuitarMotionSensitivityMin = 0.5;
++constexpr double kGuitarMotionSensitivityDefault = 1.0;
++constexpr double kGuitarMotionSensitivityMax = 2.0;
++
++// Sanitizes a user-configured sensitivity multiplier into [0.5, 2.0].
++// Non-finite or non-positive values fall back safely to 1.0 (approved default);
++// finite out-of-range values clamp to the safe boundary so rest stability holds.
++inline double SanitizeGuitarMotionSensitivity(double value, bool* adjusted_out = nullptr) {
++  if (adjusted_out) *adjusted_out = false;
++  if (!std::isfinite(value) || value <= 0.0) {
++    if (adjusted_out) *adjusted_out = true;
++    return kGuitarMotionSensitivityDefault;
++  }
++  if (value < kGuitarMotionSensitivityMin) {
++    if (adjusted_out) *adjusted_out = true;
++    return kGuitarMotionSensitivityMin;
++  }
++  if (value > kGuitarMotionSensitivityMax) {
++    if (adjusted_out) *adjusted_out = true;
++    return kGuitarMotionSensitivityMax;
++  }
++  return value;
++}
++
++// Scales Star Power trigger angle monotonically around 1.0:
++// - 0.50 (Low)     -> 1.60x base (25.0 deg -> 40.0 deg)
++// - 1.00 (Default) -> 1.00x base (25.0 deg -> 25.0 deg, exact baseline)
++// - 1.50 (High)    -> 0.84x base (25.0 deg -> 21.0 deg)
++// - 2.00 (Max)     -> 0.68x base (25.0 deg -> 17.0 deg, keeps >= 12 deg neutral floor)
++inline double ApplyStarPowerSensitivity(double base_deg, double sensitivity,
++                                        double min_deg = 15.0, double max_deg = 55.0) {
++  const double safe_base = std::isfinite(base_deg) ? std::clamp(base_deg, min_deg, max_deg) : 25.0;
++  const double s = SanitizeGuitarMotionSensitivity(sensitivity);
++  const double scale = s <= 1.0 ? (1.0 + (1.0 - s) * 1.2) : (1.0 - (s - 1.0) * 0.32);
++  return std::clamp(safe_base * scale, min_deg, max_deg);
++}
++
++// Scales Whammy deadzone and full-travel angles monotonically around 1.0 while
++// preserving a safe rest deadzone floor (>= 6.0 deg; 7.5 deg at max 2.00x):
++// - 0.50 (Low)     -> {12.0 deg, 48.0 deg} from {10.0, 30.0}
++// - 1.00 (Default) -> {10.0 deg, 30.0 deg} (exact baseline)
++// - 1.50 (High)    -> { 8.75 deg, 24.0 deg}
++// - 2.00 (Max)     -> { 7.5 deg, 18.0 deg}
++inline GuitarMotionRange ApplyWhammySensitivity(GuitarMotionRange base_range, double sensitivity) {
++  const double safe_full_base =
++      std::isfinite(base_range.full_deg) ? std::clamp(base_range.full_deg, 15.0, 90.0) : 30.0;
++  const double safe_dead_base =
++      std::isfinite(base_range.start_deg)
++          ? std::clamp(base_range.start_deg, 0.0, std::min(30.0, safe_full_base - 5.0))
++          : 10.0;
++  const double s = SanitizeGuitarMotionSensitivity(sensitivity);
++  const double full_scale = s <= 1.0 ? (1.0 + (1.0 - s) * 1.2) : (1.0 - (s - 1.0) * 0.40);
++  const double dead_scale = s <= 1.0 ? (1.0 + (1.0 - s) * 0.4) : (1.0 - (s - 1.0) * 0.25);
++  const double full_deg = std::clamp(safe_full_base * full_scale, 15.0, 90.0);
++  const double min_dead = safe_dead_base > 0.0 ? std::min(6.0, safe_dead_base) : 0.0;
++  const double dead_deg =
++      std::clamp(safe_dead_base * dead_scale, min_dead, std::min(30.0, full_deg - 5.0));
++  return {dead_deg, full_deg};
++}
++
+ struct GuitarDualMotionSample {
+   HidSixAxisSensorState left{};
+   HidSixAxisSensorState right{};
+diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
+index aaba63e..071a11f 100644
+--- a/src/input/input_system.cpp
++++ b/src/input/input_system.cpp
+@@ -96,6 +96,14 @@ REXCVAR_DEFINE_DOUBLE(input_guitar_motion_physical_whammy_full_deg, 30.0, "Input
+                      "Detached Joy-Con R angle for full Whammy")
+     .range(20.0, 90.0)
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_DOUBLE(input_guitar_motion_whammy_sensitivity, 1.0, "Input",
++                     "Whammy motion sensitivity multiplier (0.50 low, 1.00 default, 2.00 high)")
++    .range(0.5, 2.0)
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DEFINE_DOUBLE(input_guitar_motion_star_power_sensitivity, 1.0, "Input",
++                     "Star Power motion sensitivity multiplier (0.50 low, 1.00 default, 2.00 high)")
++    .range(0.5, 2.0)
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+ REXCVAR_DEFINE_BOOL(input_guitar_motion_physical_trace, false, "Input",
+                    "Log physical guitar sensor state and sampling cost")
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+@@ -152,8 +160,10 @@ GuitarMotionAxis MotionAxis(std::string_view name) {
+ }
+ 
+ GuitarMotionRange WhammyRange() {
+-  return {REXCVAR_GET(input_guitar_motion_whammy_dead_deg),
+-          REXCVAR_GET(input_guitar_motion_whammy_full_deg)};
++  return ApplyWhammySensitivity(
++      {REXCVAR_GET(input_guitar_motion_whammy_dead_deg),
++       REXCVAR_GET(input_guitar_motion_whammy_full_deg)},
++      REXCVAR_GET(input_guitar_motion_whammy_sensitivity));
+ }
+ 
+ int16_t SyntheticGuitarRy(int16_t carrier, bool trace) {
+@@ -173,7 +183,10 @@ int16_t SyntheticGuitarRy(int16_t carrier, bool trace) {
+ GuitarMotionOutput ReadDualSyntheticMotion(const X_INPUT_GAMEPAD* raw, bool trace) {
+   static std::mutex mutex;
+   static nx::SyntheticDualGuitarMotion motion(
+-      REXCVAR_GET(input_guitar_motion_star_power_deg), WhammyRange(),
++      ApplyStarPowerSensitivity(REXCVAR_GET(input_guitar_motion_star_power_deg),
++                                REXCVAR_GET(input_guitar_motion_star_power_sensitivity),
++                                15.0, 90.0),
++      WhammyRange(),
+       REXCVAR_GET(input_guitar_motion_physical_star_power),
+       REXCVAR_GET(input_guitar_motion_physical_whammy));
+   static uint32_t last_output = UINT32_MAX;
+@@ -584,19 +597,43 @@ std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
+                         "(star_power=false, whammy=false)");
+           } else {
+             const auto source = REXCVAR_GET(input_guitar_motion_physical_source);
+-            const double whammy_full = REXCVAR_GET(input_guitar_motion_physical_whammy_full_deg);
+-            const double whammy_dead =
+-                std::min<double>(REXCVAR_GET(input_guitar_motion_whammy_dead_deg), whammy_full - 5.0);
++            bool sp_adjusted = false;
++            bool wh_adjusted = false;
++            const double sp_sens = SanitizeGuitarMotionSensitivity(
++                REXCVAR_GET(input_guitar_motion_star_power_sensitivity), &sp_adjusted);
++            const double wh_sens = SanitizeGuitarMotionSensitivity(
++                REXCVAR_GET(input_guitar_motion_whammy_sensitivity), &wh_adjusted);
++            if (sp_adjusted || wh_adjusted) {
++              REXLOG_WARN("guitar-motion: out-of-range sensitivity sanitized "
++                          "(star_power={:.2f}, whammy={:.2f})",
++                          sp_sens, wh_sens);
++            }
++            const double base_whammy_full = REXCVAR_GET(input_guitar_motion_physical_whammy_full_deg);
++            const double base_whammy_dead =
++                std::min<double>(REXCVAR_GET(input_guitar_motion_whammy_dead_deg),
++                                 base_whammy_full - 5.0);
++            const GuitarMotionRange whammy_range =
++                ApplyWhammySensitivity({base_whammy_dead, base_whammy_full}, wh_sens);
++            const double star_power_deg = ApplyStarPowerSensitivity(
++                REXCVAR_GET(input_guitar_motion_physical_star_power_deg), sp_sens);
++            const double legacy_start_deg = REXCVAR_GET(input_guitar_motion_start_deg);
++            const double legacy_full_deg = std::clamp(
++                ApplyStarPowerSensitivity(REXCVAR_GET(input_guitar_motion_full_deg), sp_sens,
++                                          legacy_start_deg + 10.0, 90.0),
++                legacy_start_deg + 10.0, 90.0);
+             using Source = nx::GuitarMotionSource;
+-            REXLOG_INFO("guitar-motion: physical channels enabled (star_power={}, whammy={})",
+-                        enable_star_power, enable_whammy);
++            REXLOG_INFO("guitar-motion: physical channels enabled "
++                        "(star_power={}, whammy={}, sp_sens={:.2f} -> {:.1f} deg, "
++                        "wh_sens={:.2f} -> {:.1f}..{:.1f} deg)",
++                        enable_star_power, enable_whammy, sp_sens, star_power_deg,
++                        wh_sens, whammy_range.start_deg, whammy_range.full_deg);
+             switch_driver->StartGuitarMotion({
+                 source == "handheld" ? Source::kHandheld :
+                 source == "player" ? Source::kPlayer : Source::kAuto,
+-                REXCVAR_GET(input_guitar_motion_start_deg),
+-                REXCVAR_GET(input_guitar_motion_full_deg),
+-                REXCVAR_GET(input_guitar_motion_physical_star_power_deg),
+-                {whammy_dead, whammy_full},
++                legacy_start_deg,
++                legacy_full_deg,
++                star_power_deg,
++                whammy_range,
+                 MotionAxis(REXCVAR_GET(input_guitar_motion_physical_axis)),
+                 MotionAxis(REXCVAR_GET(input_guitar_motion_physical_right_axis)),
+                 REXCVAR_GET(input_guitar_motion_physical_invert),
+diff --git a/src/input/switch/switch_input_driver.cpp b/src/input/switch/switch_input_driver.cpp
+index 3f6dd6a..1c99942 100644
+--- a/src/input/switch/switch_input_driver.cpp
++++ b/src/input/switch/switch_input_driver.cpp
+@@ -277,13 +277,13 @@ class SwitchInputDriver::GuitarMotionWorker {
+     uint64_t next_report_ns = 0;
+     bool open = false;
+ 
+-    void Close() {
++    void Close(bool keep_rest = false) {
+       if (open) {
+         open = false;
+         hidStopSixAxisSensor(handle);
+       }
+       next_open_ns = 0;
+-      tilt.Reset(true);
++      tilt.Reset(keep_rest);
+     }
+   };
+ 
+@@ -300,7 +300,7 @@ class SwitchInputDriver::GuitarMotionWorker {
+                    unsigned side, bool present, uint64_t now) const {
+     if (!present) {
+       if (channel.open || channel.next_open_ns) {
+-        channel.Close();
++        channel.Close(false);
+       }
+       return;
+     }
+@@ -334,7 +334,7 @@ class SwitchInputDriver::GuitarMotionWorker {
+     const auto sampled_at = Now();
+     const bool valid = channel.tilt.Update(sample, sampled_at);
+     if (sampled_at - std::max(channel.opened_ns, channel.tilt.last_sample_ns()) >= 500'000'000) {
+-      channel.Close();
++      channel.Close(true);
+       channel.next_open_ns = sampled_at + 500'000'000;
+       if (options_.trace) {
+         REXLOG_INFO("guitar-sensor: side={} sample stream stopped", side ? "R" : "L");
+@@ -371,8 +371,8 @@ class SwitchInputDriver::GuitarMotionWorker {
+     while (!stop_.load()) {
+       const auto requested = requested_.load();
+       if (source != requested) {
+-        left.Close();
+-        right.Close();
++        left.Close(false);
++        right.Close(false);
+         source = requested;
+         const auto next_layout = source & 0xffff;
+         if (next_layout && next_layout != layout) {
