@@ -2,11 +2,10 @@
 
 ## Veredicto formal
 
-**CONDITIONAL GO** — mejora demostrada y reproducible sobre caché fría y durante la activación de Star Power sin regresiones de audio, gráficos ni rendimiento frente al candidato aprobado `8e3ccd593cb7347e1c18e8b57aa174c1a2d2dd1b`, manteniendo toda la gestión dentro del motor de GH3-NS y sin integrar cambios en el Launcher.
+**GO PARA CONSOLIDACIÓN EN PHASE 9** — Tras completar **Phase 8.1: Final Validation**, quedan cerrados los dos riesgos pendientes del candidato previo (`86f1e37`): se identificó y corrigió la omisión persistente de `49,522` draws ante `.spv` con corrupción de cuerpo y magia intacta, se verificó la regeneración bit a bit y `0` persistencia tras reinicio en hardware real, y se completó la validación visual humana en consola física (caché fría, caché caliente tras reinicio y recuperación visual ante corrupción) sin objetos faltantes, sin micropantallazos negros y con audio sincronizado.
 
-**Condiciones explícitas previas a integración definitiva en `main` o publicación pública:**
-1. Ejecutar la compuerta obligatoria **`Combined4`** sobre el candidato antes de cualquier publicación pública.
-2. Opcionalmente, realizar una pasada de verificación visual humana en consola con el NRO final (`c16fecb6...`) y, en una fase posterior si se desea endurecer la capa 1, añadir validación estructural de framing SPIR-V en `spirv_cache::Valid()` para rechazar `.spv` con corrupción interna que conserven la magia `0x07230203`.
+**Compuerta obligatoria previa a publicación pública:**
+- **`Combined4`** permanece como compuerta obligatoria previa a publicación y deberá ejecutarse sobre el candidato definitivo consolidado en Phase 9.
 
 ---
 
@@ -19,10 +18,11 @@
 | Worktree aislado | `/Users/erickhernandezgutierrez/Developer/GH3-NS/gh3-ns-shader-cache-preparation` |
 | Rama experimental | `feature/shader-cache-preparation` |
 | Antecedente recuperado | `2c639b016a00bbdf49a65561c6fa262f5a1c0ae5` (`feature/shader-cache-prewarm`, PoC `ae68336`) |
-| NRO Switch reproducible | `out/p81/builds/run1/gh3-p81-cache-prep.nro` (`0.5.0-p81-cache-prep`) |
-| Tamaño NRO | `65,833,014` bytes (`0x3ec0000` bytes + sección de assets; `tools/check_nro.py` PASS) |
-| SHA-256 NRO (`run1 == run2`) | `c16fecb650bdd2e770f5964a3e1840a7728bedd69dc0c003bbca620760af3dad` |
-| SHA-256 ELF (`run1 == run2`) | `3d3d096f8f5325ea778e5805d5caad5a035e5dc6b5f66720b81fd287e16b7ec2` |
+| Candidato Phase 8.1 previo (referencia preservada) | Commit `86f1e376b0bd2bd66517842a70230b3e9f113a98` · NRO SHA-256 `c16fecb650bdd2e770f5964a3e1840a7728bedd69dc0c003bbca620760af3dad` (`65,833,014 B`, preservado en `out/p81/builds/prev-86f1e37/`) |
+| **NRO Switch definitivo reproducible** | `out/p81/builds/run1/gh3-p81-cache-prep.nro` (`0.5.0-p81-cache-prep`) |
+| **Tamaño NRO definitivo** | `65,837,110` bytes (`0x3ec1000` bytes + sección de assets; `tools/check_nro.py` PASS) |
+| **SHA-256 NRO definitivo (`run1 == run2`)** | `15fb8e5b5ee90c3eeeee78761e35dd0e0c6be616f25b7511730a0123eac1b22d` |
+| **SHA-256 ELF definitivo (`run1 == run2`)** | `990883b5ffef6c174ab976bf755b63e03fe73c1c985eddd0e291e03ccedbfe35` |
 | Autor NACP | `Guillerme Manhaes (original) / erigold (GH3-NS)` |
 | Hardware de validación | Nintendo Switch OLED (Mariko, `192.168.1.43`), 1280×720 portátil, clocks stock verificados `1020.0 / 460.8 / 1331.2 MHz` |
 | Raíz aislada en SD | `/switch/p81/` (`/switch/gh3-nx/` preservado intacto) |
@@ -163,4 +163,73 @@ Justificación basada en la evidencia:
 | `AUDIO REGRESSION PASS` | **PASS** | `0` underruns y `0.000 ms` de drift PCM en `final-sp-cand` (`-4.125 ms`, 124 ventanas), `final-corrupt-rec` (`-6.750 ms`, 134 ventanas) y `mitch-cold-cand` (`-5.250 ms`, 85 ventanas). |
 | `GRAPHICAL REGRESSION PASS` | **PASS** | `0` pantallazos negros; solo `49/25` draws omitidos en primer Star Power (`0.005 %`), `0/0` en caliente; se reutiliza validación visual humana de Fase 8.2 para los mismos umbrales de compuerta. |
 | `PERFORMANCE PASS` | **PASS** | `final-sp-cand` (`29.9244 FPS`, `13 >50 ms`) y `final-corrupt-rec` (`29.9424 FPS`, `10 >50 ms`) superan `29.900 FPS` y a `final-warm-ctrl` (`29.8825 FPS`, `20 >50 ms`). `Combined4` sigue siendo compuerta obligatoria previa a publicación. |
-| `INTEGRITY PASS` | **PASS** | Inventario `inventory.nro` pre y post-pruebas (`out/p81/inventory_before.json` vs `out/p81/inventory_after.json`): **78/78 archivos protegidos idénticos byte a byte** (`missing=0`, `extra=0`, `changed=0`). |
+| `INTEGRITY PASS` | **PASS** | Inventario `inventory.nro` pre y post-pruebas (`out/p81/inventory_before.json` vs `out/p81/inventory_after.json` y `out/p81/inventory_final_validation.json`): **78/78 archivos protegidos idénticos byte a byte** (`missing=0`, `extra=0`, `changed=0`). |
+
+---
+
+## 8. Phase 8.1: Final Validation — Cierre de riesgos pendientes
+
+### 8.1. Análisis técnico de los 20 / 49,522 draws omitidos (`final-corrupt-rec`)
+
+El análisis directo del código fuente ([src/native/native_renderer.cpp](file:///Users/erickhernandezgutierrez/Developer/GH3-NS/gh3-ns-shader-cache-preparation/src/native/native_renderer.cpp)) y de los artefactos preservados de `final-corrupt-rec` (`game.log`, `seed.json`, `cache_after.json`, `p81_analysis.json`) determinó con certeza causal:
+
+1. **Significado exacto de los contadores `6` y `13`** (`native_renderer.cpp` líneas 4775–4780, 5072–5076, 5139–5146):
+   - **Razón `6` (`translation`):** `EnsureTranslated()` devolvió `false` porque la traducción del shader estaba en vuelo en `translation_thread` (o falló). En `final-corrupt-rec`, `reason_6 = 20` correspondió exclusivamente a omisiones transitorias normales de 1–5 frames durante la compilación asíncrona de pipelines nuevos (comparable a `final-sp-cand`: `49` y `bb-cold-cand`: `99`).
+   - **Razón `13` (`pipeline`):** `GetPipeline()` devolvió `VK_NULL_HANDLE` (bien porque el pipeline estaba pendiente en `pipeline_thread`, bien porque `CreatePipeline()` falló y registró `pipelines.emplace(hash, VK_NULL_HANDLE)`).
+2. **Causa raíz de las `49,522` omisiones:**
+   - La inyección `corrupt_all` truncó `pipelines-11F.bin` a `40` bytes, alteró el byte `48` de `native-...-011F.cache` e **invirtió los bytes `20..63` (palabras `5..15`) de `shaders/spirv/002dbd2d32777e7a.spv`** manteniendo intacta la cabecera SPIR-V de 5 palabras (`0x07230203`).
+   - El manifiesto y la caché del driver fueron descartados y reconstruidos limpiamente en `9.3 ms`.
+   - En el frame `1443`, `spirv_cache::Load()` aceptó `002dbd2d32777e7a.spv` porque `Valid()` solo revisaba `size >= 5 && binary[0] == 0x07230203`.
+   - **Mesa/NVK difiere el parseo `spirv_to_nir` desde `vkCreateShaderModule()` hasta `vkCreateGraphicsPipelines()`**: `vkCreateShaderModule()` devolvió `VK_SUCCESS`, nunca se activó el borrado de recuperación (`corrupt_spv_rebuilt = []`, `spirv cache: 146 hits, 0 stored`), y `vkCreateGraphicsPipelines()` falló (`ok=0`) para dos pipelines que comparten ese shader (`VS 8E54B9A1F6F3C032`, `PS 32C5C1E2E23BBEA2`):
+     - `BCACC8C3A3F9259E` (`blend=00010001`, `depth_w=1`, `0.33 ms`, `ok=0`)
+     - `7DCFA50EC36AC0C9` (`blend=01060106`, `depth_w=0`, `0.29 ms`, `ok=0`)
+     Ambos fallaron en Mesa `../src/vulkan/runtime/vk_nir.c:63` con `SPIR-V parsing FAILED: count >= 1 && w + count <= end` → `spirv_to_nir failed (VK_ERROR_UNKNOWN)`.
+3. **Impacto visual y persistencia:**
+   - **Descarte permanente durante la sesión:** `GetPipeline()` insertó `VK_NULL_HANDLE` en `pipelines` para ambos hashes, omitiendo `1,187–3,958` draws cada 10 s (~7.5–13.2 draws/frame) durante toda la canción (`49,522` draws).
+   - **Sin regeneración y persistente tras reinicio:** `002dbd2d32777e7a.spv` nunca fue borrado ni reescrito en SD (`cache_after.json` mantuvo los `2,028,488 B` intactos), por lo que la corrupción persistía en reinicios posteriores.
+
+### 8.2. Corrección mínima implementada
+
+Sin introducir un validador SPIR-V completo y manteniendo 100 % de compatibilidad con cachés `0x011F` (`kFormat = 1`):
+
+- **Capa 1 — Validación estructural ligera de framing SPIR-V ([src/native/native_spirv_cache.h](file:///Users/erickhernandezgutierrez/Developer/GH3-NS/gh3-ns-shader-cache-preparation/src/native/native_spirv_cache.h)):**
+  - `spirv_cache::Valid()` verifica ahora: `binary.size() >= 6`, magia `0x07230203`, palabra de versión SPIR-V válida (`(binary[1] & 0xFF0000FFu) == 0 && (binary[1] >> 16) != 0`), `bound > 0`, `schema == 0` y un recorrido lineal del framing de instrucciones (`word_count = binary[i] >> 16`, `1 <= word_count <= binary.size() - i`) hasta el final exacto del búfer.
+  - `spirv_cache::Load()` expone `bool* corrupt_out = nullptr` (retrocompatible) para distinguir *cache miss* ausente de archivo inválido en disco; en disco corrupto, `ShaderModuleFor()` registra `[native] spirv cache: corrupt module <key>, rebuilding`, elimina el archivo con `spirv_cache::Remove()` y regenera limpiamente desde el SPIR-V original del traductor.
+- **Capa 2 — Defensa en profundidad acotada en `CreatePipeline()` ([src/native/native_renderer.cpp](file:///Users/erickhernandezgutierrez/Developer/GH3-NS/gh3-ns-shader-cache-preparation/src/native/native_renderer.cpp)):**
+  - Si un `.spv` cargado de disco superara el framing pero fallara en `spirv_to_nir` durante `vkCreateGraphicsPipelines()`, `RecoverCachedShaderModule()` elimina el `.spv` sospechoso, reconstruye el módulo desde el traductor **como máximo 1 vez por traducción** (`rebuilt_shader_modules`, protegiendo contra reintentos indefinidos), retira el handle antiguo a `retired_shader_modules` (sin `use-after-free`, destruido en `~Impl()`) y reintenta `vkCreateGraphicsPipelines()` una única vez.
+- **Pruebas unitarias de regresión ([tests/test_spirv_cache.py](file:///Users/erickhernandezgutierrez/Developer/GH3-NS/gh3-ns-shader-cache-preparation/tests/test_spirv_cache.py), [tests/test_async_gate.py](file:///Users/erickhernandezgutierrez/Developer/GH3-NS/gh3-ns-shader-cache-preparation/tests/test_async_gate.py)):**
+  - Cubren cabecera sola, versión inválida, `bound == 0`, `schema != 0`, `word_count == 0`, `word_count` truncado, inversión exacta de bytes de cuerpo con magia intacta (`corrupt_all`), bandera `corrupt_out` y `Remove()`. **58/58 pruebas host PASS** (`7.07 s`).
+
+### 8.3. Regresión dirigida en hardware (Switch OLED física, NRO `15fb8e5b...`)
+
+| Corrida | Escenario | Prewarm arranque | `corrupt_spv_rebuilt` | `spirv_to_nir` / `Pipeline failed` | `BCACC8C3A3F9259E` / `7DCFA50EC36AC0C9` | Skips `6` / `13` | FPS nuevos (`max`, `≥100 ms`) | Audio underruns / drift PCM |
+|---|---|---:|---|---:|---|---:|---:|---|
+| `final-corrupt-rec` *(antes, `86f1e37`)* | `corrupt_all` (Backyard) | 0/0 (9.3 ms) | `[]` *(no detectado)* | **2 / 2** | `ok=0` / `ok=0` | 20 / **49,522** | 29.9424 (`66.868 ms`, 0) | 0 / 0.00 ms |
+| **`final-corrupt-rec-v2`** *(después, `15fb8e5b`)* | **`corrupt_all` (Backyard)** | **0/0 (4.1 ms)** | **`002dbd2d32777e7a`** | **0 / 0** | **`ok=1` (`66.74 ms`) / `ok=1` (`0.04 ms`)** | **56 / 75** | **29.9125 (`66.812 ms`, 0)** | **0 / 0.00 ms (`-1.875 ms`, 123 ventanas)** |
+| **`final-corrupt-reboot-v2`** *(reinicio sobre caché reparada)* | **Reinicio directo sobre `cache-f-corrupt-v2`** | **125/125 (`1,156.0 ms`, 0 failed)** | **`[]` (0 corrupción)** | **0 / 0** | **Precalentados (0 compiles)** | **2 / 1** | **29.9065 (`66.875 ms`, 0)** | **0 / 0.00 ms (`-7.500 ms`, 124 ventanas)** |
+
+- **Regeneración exacta comprobada:** `002dbd2d32777e7a.spv` se reconstruyó en `/switch/p81/cache-f-corrupt-v2/shaders/spirv/` con tamaño **`10,452` bytes** y SHA-256 **`69ad621ccac00fdfaa171ef600cfda63b856a1341bcd4f7b9ecf515560bf9b13`**, **idéntico bit a bit** al original limpio de `seed.json`.
+- **Reducción de omisiones `reason 13`:** de `49,522` a `75` en la corrida de recuperación (`-99.85 %`, solo omisiones transitorias normales en 12 pipelines nuevos, `0` en ventanas estables) y **`1`** en el reinicio posterior (`125/125` pipelines precalentados, `148` hits SPIR-V, `0` fallos).
+
+### 8.4. Validación visual humana en Nintendo Switch OLED física
+
+Realizada por el usuario en consola física (`192.168.1.43`), modo 720p portátil (`1280x720`), frecuencias stock verificadas (`1020.0 / 460.8 / 1331.2 MHz`), instalación aislada `/switch/p81/` y NRO definitivo `15fb8e5b5ee90c3eeeee78761e35dd0e0c6be616f25b7511730a0123eac1b22d`:
+
+| Sesión humana | Condición de caché | Canción jugada | Telemetría registrada | Confirmación visual y auditiva del usuario |
+|---|---|---|---|---|
+| **1. `human-cold`** | Caché fría **`0 B`** (`/switch/p81/cache-human-1`) | *Slow Ride* (Backyard Bash, con Star Power) | Gameplay armado `263.0 s` (`frame 3095→10985`), **`0` slow frames `>50 ms` ni `>100 ms`** en todas las ventanas de 10 s, `14` shaders + `14` pipelines asíncronos (`0` sync, `0` fallos), `0` underruns, caché final `4.62 MB` (`123 .spv`, `120` pipelines) | *"No visualicé micropantallazos en el gameplay, funcionó bastante sincronizado, estable y fluido."* |
+| **2. `human-warm`** | Caché caliente desde SD tras reinicio (`4.62 MB`, **`120/120` prewarm en `1,238.6 ms`, 0 fallos**) | *Hit Me With Your Best Shot* (Backyard Bash, con Star Power) | Clocks `[1020.0, 460.8, 1331.2] MHz`, en canción (`0..185.6 s`): **`29.9515 FPS`**, `p95=33.495 ms`, `p99=33.627 ms`, `max=66.808 ms`, **`0 ≥ 100 ms`** (único salto `299.9 ms` en transición a Resultados en `186.1 s`), `0` shaders / `2` pipelines async, `reason 6/13 = 0/2`, **`0` underruns** (`38,366` paquetes PCM) | *"De igual forma vi la partida fluida al ser técnicamente la primera canción."* |
+| **3. `human-corrupt`** | Escenario exacto **`corrupt_all`** (`002dbd2d32777e7a.spv` invertido bytes `20..63`, manifiesto `40 B`, driver cache alterada) | *Hit Me With Your Best Shot* (Career → Backyard Bash, con Star Power) | Clocks `[1020.0, 460.8, 1331.2] MHz`, **`002dbd2d32777e7a.spv` detectado y regenerado bit a bit** (`69ad621c...bf9b13`), **`0` errores `spirv_to_nir`**, `0` fallos de pipeline, `reason 6/13 = 54/78`, en canción (`0..185.6 s`): **`29.9192 FPS`**, `p95=33.497 ms`, `p99=33.638 ms`, `max=66.869 ms`, **`0 ≥ 100 ms`**, **`0` underruns** (`20,610` paquetes PCM) | *"No se presentan objetos visuales faltantes, el Star Power se activa con fluidez, no se presentan micropantallazos y el audio está sincronizado."* |
+
+### 8.5. Criterios de aceptación — Phase 8.1 Final Validation
+
+| Criterio | Estado | Evidencia verificada |
+|---|---|---|
+| `DRAW SKIP ANALYSIS PASS` | **PASS** | Significado exacto de razones `6` y `13`, causalidad de los `49,522` draws omitidos y persistencia en SD demostrados sobre código y logs de `final-corrupt-rec`. |
+| `CACHE RECOVERY PASS` | **PASS** | `final-corrupt-rec-v2`, `final-corrupt-reboot-v2` y `human-corrupt` regeneraron `002dbd2d32777e7a.spv` bit a bit (`69ad621c...bf9b13`), reconstruyeron manifiesto y driver cache, y arrancaron con `125/125` pipelines (`0` fallos, `reason 13 = 1`). |
+| `SPIR-V REGRESSION PASS` | **PASS** | `58/58` pruebas host PASS (`test_spirv_cache.py`, `test_async_gate.py`, suite caché/renderer) + doble build reproducible (`run1 == run2`, `15fb8e5b...`, `check_nro` y `check_no_game_content` limpios) + regresión hardware `final-corrupt-rec-v2` / `final-corrupt-reboot-v2`. |
+| `HUMAN VISUAL PASS` | **PASS** | Confirmación directa del usuario en Switch OLED física en las 3 sesiones (`human-cold`, `human-warm`, `human-corrupt`): escenario/mástil/notas/efectos completos y fluidos sin artefactos. |
+| `STAR POWER PASS` | **PASS** | Activación y desactivación de Star Power validadas en automatizado (`final-sp-cand`, `final-corrupt-rec-v2`) y en validación visual humana (`human-cold`, `human-warm`, `human-corrupt`) con `0` stalls `≥100 ms`. |
+| `AUDIO PASS` | **PASS** | `0` underruns y `0.000 ms` de drift PCM en todas las regresiones (`final-corrupt-rec-v2`, `final-corrupt-reboot-v2`) y `0` underruns + sincronización confirmada por el usuario en las 3 sesiones humanas. |
+| `BLACK SCREEN REGRESSION PASS` | **PASS** | `0` micropantallazos negros confirmados visualmente por el usuario en frío, caliente y recuperación de corrupción. |
+| `INTEGRITY PASS` | **PASS** | `out/p81/inventory_final_validation.json` vs `out/p81/inventory_before.json` (`inventory.nro`): **78/78 archivos protegidos idénticos byte a byte** (`missing=0`, `extra=0`, `changed=0`). Launcher (`365c59d`), Installer, saves y caché habitual intactos. |

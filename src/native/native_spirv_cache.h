@@ -46,20 +46,42 @@ inline std::string FileName(uint64_t key) {
   return name;
 }
 
-// Um módulo SPIR-V plausível: cabeçalho de 5 palavras e a magia.
+// Validação estrutural leve do módulo SPIR-V: cabeçalho de 5 palavras (magia, versão,
+// bound > 0, schema == 0) e enquadramento word_count de cada instrução até o fim exato
+// do buffer. Não substitui um validador SPIR-V completo, mas rejeita truncamentos e
+// corrupções de corpo que mantêm a magia intacta antes de chegar ao driver.
 inline bool Valid(const std::vector<uint32_t>& binary) {
-  return binary.size() >= 5 && binary[0] == kSpirvMagic;
+  if (binary.size() < 6) return false;
+  if (binary[0] != kSpirvMagic) return false;
+  // Versão SPIR-V: 0x00MMmm00 com versão principal >= 1.
+  if ((binary[1] & 0xFF0000FFu) != 0u || (binary[1] >> 16) == 0u) return false;
+  if (binary[3] == 0u) return false;  // ID bound deve ser > 0
+  if (binary[4] != 0u) return false;  // schema reservado deve ser 0
+  size_t i = 5;
+  while (i < binary.size()) {
+    const uint32_t word_count = binary[i] >> 16;
+    if (word_count == 0u || word_count > binary.size() - i) return false;
+    i += word_count;
+  }
+  return i == binary.size();
 }
 
-inline bool Load(const std::filesystem::path& dir, uint64_t key, std::vector<uint32_t>* out) {
+inline bool Load(const std::filesystem::path& dir, uint64_t key, std::vector<uint32_t>* out,
+                 bool* corrupt_out = nullptr) {
+  if (corrupt_out) *corrupt_out = false;
   std::ifstream file(dir / FileName(key), std::ios::binary | std::ios::ate);
   if (!file) return false;
   const std::streamoff size = file.tellg();
-  if (size <= 0 || size % 4) return false;
+  if (size <= 0 || size % 4) {
+    if (corrupt_out) *corrupt_out = true;
+    return false;
+  }
   std::vector<uint32_t> data(size_t(size) / 4);
   file.seekg(0);
-  if (!file.read(reinterpret_cast<char*>(data.data()), size)) return false;
-  if (!Valid(data)) return false;
+  if (!file.read(reinterpret_cast<char*>(data.data()), size) || !Valid(data)) {
+    if (corrupt_out) *corrupt_out = true;
+    return false;
+  }
   *out = std::move(data);
   return true;
 }

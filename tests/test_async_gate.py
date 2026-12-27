@@ -56,7 +56,8 @@ int main(int argc, char** argv) {
   // Verify spirv_cache::Remove cleans up a corrupt file safely.
   if (argc > 1) {
     std::filesystem::path dir = argv[1];
-    std::vector<uint32_t> spv = {gh3::native::spirv_cache::kSpirvMagic, 0x10000, 0, 8, 0};
+    std::vector<uint32_t> spv = {gh3::native::spirv_cache::kSpirvMagic, 0x10000, 0, 8, 0,
+                                 0x00020011, 1};
     if (!gh3::native::spirv_cache::Store(dir, 0x1234, spv)) return Fail("store");
     gh3::native::spirv_cache::Remove(dir, 0x1234);
     std::vector<uint32_t> out;

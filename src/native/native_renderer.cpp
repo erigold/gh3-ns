@@ -1790,7 +1790,9 @@ struct Renderer::Impl {
   // T35: VkShaderModule do shader, otimizado pelo spirv-opt quando a cvar está ligada. Criado uma
   // vez por tradução (não por quadro); em falha cai no módulo original do SDK.
   VkShaderModule ShaderModuleFor(VulkanShader::VulkanTranslation* translation,
-                                 bool from_worker = false);
+                                 bool from_worker = false, bool force_rebuild = false);
+  VkShaderModule RecoverCachedShaderModule(VulkanShader::VulkanTranslation* translation,
+                                           VkShaderModule current_module, bool from_worker);
   void DrainTranslations();
   void TranslationThread();
   // Serializes heavy background compiler passes (spirv-opt and NVK/NAK pipeline compilation) on
@@ -1822,6 +1824,10 @@ struct Renderer::Impl {
   // T35: módulos do spirv-opt por tradução (a tradução do SDK fica intacta para o fallback).
   std::mutex optimized_modules_mutex;
   std::unordered_map<VulkanShader::VulkanTranslation*, VkShaderModule> optimized_shader_modules;
+  std::unordered_set<VulkanShader::VulkanTranslation*> disk_cached_shader_modules;
+  std::unordered_set<VulkanShader::VulkanTranslation*> rebuilt_shader_modules;
+  std::vector<VkShaderModule> retired_shader_modules;
+  std::mutex shader_rebuild_mutex;
   std::mutex spirv_opt_stats_mutex;
   // Cache em disco do SPIR-V simplificado/otimizado (native_spirv_cache.h); vazio = sem cache.
   std::filesystem::path spirv_cache_dir;
@@ -1834,6 +1840,8 @@ struct Renderer::Impl {
   struct PipelineJob {
     uint64_t hash = 0;
     PipelineKey key = {};
+    VulkanShader::VulkanTranslation* vs_translation = nullptr;
+    VulkanShader::VulkanTranslation* ps_translation = nullptr;
     VkShaderModule vertex = VK_NULL_HANDLE;
     VkShaderModule pixel = VK_NULL_HANDLE;
     VkShaderModule geometry = VK_NULL_HANDLE;
@@ -1842,7 +1850,7 @@ struct Renderer::Impl {
   VkPipeline GetPipeline(const PipelineKey& key, VulkanShader::VulkanTranslation* vs,
                          VulkanShader::VulkanTranslation* ps, VkShaderModule geometry,
                          VkPipelineLayout layout, bool* pending_out);
-  VkPipeline CreatePipeline(const PipelineJob& job);
+  VkPipeline CreatePipeline(const PipelineJob& job, bool from_worker = false);
   void DrainCompletedPipelines();
   void PipelineThread();
   std::unordered_set<uint64_t> pending_pipelines;
@@ -2727,6 +2735,12 @@ void Renderer::Impl::Shutdown() {
       if (module) dfn().vkDestroyShaderModule(vk, module, nullptr);
     }
     optimized_shader_modules.clear();
+    for (VkShaderModule module : retired_shader_modules) {
+      if (module) dfn().vkDestroyShaderModule(vk, module, nullptr);
+    }
+    retired_shader_modules.clear();
+    disk_cached_shader_modules.clear();
+    rebuilt_shader_modules.clear();
   }
   for (auto& [key, layout] : pipeline_layouts) {
     dfn().vkDestroyPipelineLayout(vk, layout.layout, nullptr);
@@ -2880,7 +2894,7 @@ size_t Renderer::Impl::WritePendingSpirvStoresSync() {
 // nunca por quadro). A simplificação roda mesmo com o spirv-opt desligado: é ela que tira o
 // max(a,a) do caminho do driver na GPU.
 VkShaderModule Renderer::Impl::ShaderModuleFor(VulkanShader::VulkanTranslation* translation,
-                                               bool from_worker) {
+                                               bool from_worker, bool force_rebuild) {
   const bool simplify_shader = REXCVAR_GET(gh3_native_shader_simplify);
   const bool optimize_shader = REXCVAR_GET(gh3_native_spirv_opt);
   const bool fast_math = REXCVAR_GET(gh3_native_shader_fast_math);
@@ -2888,7 +2902,7 @@ VkShaderModule Renderer::Impl::ShaderModuleFor(VulkanShader::VulkanTranslation* 
   if (!simplify_shader && !optimize_shader && !fast_math && !implicit_lod) {
     return translation->GetOrCreateShaderModule();
   }
-  {
+  if (!force_rebuild) {
     std::lock_guard<std::mutex> lock(optimized_modules_mutex);
     auto it = optimized_shader_modules.find(translation);
     if (it != optimized_shader_modules.end()) {
@@ -2908,9 +2922,10 @@ VkShaderModule Renderer::Impl::ShaderModuleFor(VulkanShader::VulkanTranslation* 
           : spirv_cache::Key(binary, simplify_shader, optimize_shader, fast_math, implicit_lod);
   bool from_cache = false;
   VkShaderModule module = VK_NULL_HANDLE;
-  if (cache_key) {
+  if (cache_key && !force_rebuild) {
     std::vector<uint32_t> cached;
-    if (spirv_cache::Load(spirv_cache_dir, cache_key, &cached)) {
+    bool corrupt_on_disk = false;
+    if (spirv_cache::Load(spirv_cache_dir, cache_key, &cached, &corrupt_on_disk)) {
       VkShaderModuleCreateInfo info = {};
       info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
       info.codeSize = cached.size() * sizeof(uint32_t);
@@ -2920,14 +2935,22 @@ VkShaderModule Renderer::Impl::ShaderModuleFor(VulkanShader::VulkanTranslation* 
         spirv_cache_hits.fetch_add(1, std::memory_order_relaxed);
         std::lock_guard<std::mutex> lock(optimized_modules_mutex);
         optimized_shader_modules[translation] = module;
+        disk_cached_shader_modules.insert(translation);
         return module;
       }
+      corrupt_on_disk = true;
+      module = VK_NULL_HANDLE;
+    }
+    if (corrupt_on_disk) {
       // Corrupt .spv on disk: remove it and fall through to re-optimize cleanly instead of
       // falling back to unoptimized SPIR-V (which causes multi-second NVK compiles on Switch).
       REXLOG_WARN("[native] spirv cache: corrupt module {:016x}, rebuilding", cache_key);
       spirv_cache::Remove(spirv_cache_dir, cache_key);
-      module = VK_NULL_HANDLE;
     }
+  } else if (cache_key && force_rebuild) {
+    REXLOG_WARN("[native] spirv cache: corrupt module {:016x}, rebuilding after pipeline failure",
+                cache_key);
+    spirv_cache::Remove(spirv_cache_dir, cache_key);
   }
   const auto opt_t0 = std::chrono::steady_clock::now();
   if (!from_cache && (simplify_shader || fast_math || implicit_lod)) {
@@ -3006,14 +3029,48 @@ VkShaderModule Renderer::Impl::ShaderModuleFor(VulkanShader::VulkanTranslation* 
         from_worker ? 1 : 0, opt_ms, store_ms, deferred_store ? 1 : 0,
         current_frame_atomic.load(std::memory_order_relaxed), NativeMonotonicTickNs());
   }
-  if (module == VK_NULL_HANDLE) {
-    // Sem simplificação/otimização (ou o driver recusou o módulo): o original do tradutor, que o
-    // VulkanTranslation é dono de destruir. Não entra no mapa (senão seria destruído duas vezes).
-    return translation->GetOrCreateShaderModule();
+  {
+    std::lock_guard<std::mutex> lock(optimized_modules_mutex);
+    auto old_it = optimized_shader_modules.find(translation);
+    if (old_it != optimized_shader_modules.end()) {
+      if (old_it->second != VK_NULL_HANDLE && old_it->second != module) {
+        retired_shader_modules.push_back(old_it->second);
+      }
+      optimized_shader_modules.erase(old_it);
+    }
+    disk_cached_shader_modules.erase(translation);
+    if (module != VK_NULL_HANDLE) {
+      optimized_shader_modules[translation] = module;
+      return module;
+    }
   }
-  std::lock_guard<std::mutex> lock(optimized_modules_mutex);
-  optimized_shader_modules[translation] = module;
-  return module;
+  // Sem simplificação/otimização (ou o driver recusou o módulo): o original do tradutor, que o
+  // VulkanTranslation é dono de destruir. Não entra no mapa (senão seria destruído duas vezes).
+  return translation->GetOrCreateShaderModule();
+}
+
+VkShaderModule Renderer::Impl::RecoverCachedShaderModule(
+    VulkanShader::VulkanTranslation* translation, VkShaderModule current_module, bool from_worker) {
+  if (!translation || current_module == VK_NULL_HANDLE) return current_module;
+  std::lock_guard<std::mutex> rebuild_lock(shader_rebuild_mutex);
+  {
+    std::lock_guard<std::mutex> lock(optimized_modules_mutex);
+    if (rebuilt_shader_modules.count(translation)) {
+      // Strictly at most one rebuild per translation; reuse the rebuilt module if this job
+      // still references the superseded handle.
+      auto it = optimized_shader_modules.find(translation);
+      if (it != optimized_shader_modules.end() && it->second != VK_NULL_HANDLE) {
+        return it->second;
+      }
+      return translation->GetOrCreateShaderModule();
+    }
+    if (!disk_cached_shader_modules.count(translation)) {
+      return current_module;
+    }
+    rebuilt_shader_modules.insert(translation);
+  }
+  VkShaderModule rebuilt = ShaderModuleFor(translation, from_worker, /*force_rebuild=*/true);
+  return rebuilt != VK_NULL_HANDLE ? rebuilt : current_module;
 }
 
 // Translation runs on one worker thread with a translator of its own. Being one
@@ -3134,6 +3191,8 @@ VkPipeline Renderer::Impl::GetPipeline(const PipelineKey& key,
   PipelineJob job;
   job.hash = hash;
   job.key = key;
+  job.vs_translation = vs;
+  job.ps_translation = ps;
   job.vertex = ShaderModuleFor(vs, false);
   job.pixel = ps ? ShaderModuleFor(ps, false) : VK_NULL_HANDLE;
   job.geometry = geometry;
@@ -3222,7 +3281,7 @@ void Renderer::Impl::PipelineThread() {
       std::lock_guard<std::mutex> compile_lock(compile_worker_mutex);
       last_compile_tick_ns.store(NativeMonotonicTickNs(), std::memory_order_relaxed);
       const auto pl_t0 = std::chrono::steady_clock::now();
-      pipeline = CreatePipeline(job);
+      pipeline = CreatePipeline(job, /*from_worker=*/true);
       last_compile_tick_ns.store(NativeMonotonicTickNs(), std::memory_order_relaxed);
       create_ms =
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pl_t0)
@@ -3249,7 +3308,7 @@ void Renderer::Impl::PipelineThread() {
 
 // Builds the pipeline for a key. Only reads immutable state, so it runs on the
 // pipeline worker as well as on the ring thread.
-VkPipeline Renderer::Impl::CreatePipeline(const PipelineJob& job) {
+VkPipeline Renderer::Impl::CreatePipeline(const PipelineJob& job, bool from_worker) {
   const PipelineKey& key = job.key;
   VkShaderModule geometry = job.geometry;
   VkPipelineLayout layout = job.layout;
@@ -3390,9 +3449,29 @@ VkPipeline Renderer::Impl::CreatePipeline(const PipelineJob& job) {
   VkPipeline pipeline = VK_NULL_HANDLE;
   if (dfn().vkCreateGraphicsPipelines(vk, driver_cache, 1, &info, nullptr, &pipeline) !=
       VK_SUCCESS) {
-    REXLOG_ERROR("[native] Pipeline creation failed (VS {:016X}, PS {:016X})", key.vs_hash,
-                 key.ps_hash);
     pipeline = VK_NULL_HANDLE;
+    // Defense-in-depth: Mesa/NVK defers spirv_to_nir parsing until vkCreateGraphicsPipelines.
+    // If a disk-cached .spv passed structural framing yet still failed driver parsing, discard
+    // and rebuild the cached shader module(s) from source at most once, then retry once.
+    const VkShaderModule recovered_vs =
+        RecoverCachedShaderModule(job.vs_translation, job.vertex, from_worker);
+    const VkShaderModule recovered_ps =
+        job.pixel ? RecoverCachedShaderModule(job.ps_translation, job.pixel, from_worker)
+                  : VK_NULL_HANDLE;
+    if (recovered_vs != job.vertex || recovered_ps != job.pixel) {
+      for (uint32_t i = 0; i < stage_count; ++i) {
+        if (stages[i].stage == VK_SHADER_STAGE_VERTEX_BIT) stages[i].module = recovered_vs;
+        if (stages[i].stage == VK_SHADER_STAGE_FRAGMENT_BIT) stages[i].module = recovered_ps;
+      }
+      if (dfn().vkCreateGraphicsPipelines(vk, driver_cache, 1, &info, nullptr, &pipeline) !=
+          VK_SUCCESS) {
+        pipeline = VK_NULL_HANDLE;
+      }
+    }
+    if (pipeline == VK_NULL_HANDLE) {
+      REXLOG_ERROR("[native] Pipeline creation failed (VS {:016X}, PS {:016X})", key.vs_hash,
+                   key.ps_hash);
+    }
   }
   return pipeline;
 }
@@ -7168,6 +7247,8 @@ bool Renderer::Impl::PrewarmEntry(prewarm::Entry&& entry, bool async) {
   PipelineJob job;
   job.hash = entry.hash;
   job.key = key;
+  job.vs_translation = vs_translation;
+  job.ps_translation = ps_translation;
   job.vertex = ShaderModuleFor(vs_translation);
   job.pixel = ps_translation ? ShaderModuleFor(ps_translation) : VK_NULL_HANDLE;
   job.geometry = geometry_module;
