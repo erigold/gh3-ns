@@ -1,0 +1,362 @@
+diff --git a/include/rex/input/guitar_alt.h b/include/rex/input/guitar_alt.h
+index 799e245..cfeb25a 100644
+--- a/include/rex/input/guitar_alt.h
++++ b/include/rex/input/guitar_alt.h
+@@ -1,11 +1,19 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <cstdlib>
++#include <string_view>
+ 
+ #include <rex/input/input.h>
+ 
+ namespace rex::input {
+ 
++enum class GuitarControlMode {
++  kController,
++  kGuitarStrumming,
++  kGuitarTap,
++};
++
+ constexpr uint8_t kGuitarAltSubtype = 0x07;
+ constexpr int16_t kGuitarAltRestRy = 32767 - 179 * 256;
+ constexpr uint16_t kGuitarAltButtons =
+@@ -19,6 +27,33 @@ constexpr bool UseGuitarAlt(bool enabled, uint32_t user_index) {
+   return enabled && user_index == 0;
+ }
+ 
++// Explicit input_control_mode takes precedence over legacy input_guitar_alt.
++// When input_control_mode is empty/absent, legacy input_guitar_alt preserves
++// Controller (false) or Guitar Strumming (true) for existing installations.
++constexpr GuitarControlMode ResolveGuitarControlMode(std::string_view mode_cvar,
++                                                     bool legacy_guitar_alt,
++                                                     uint32_t user_index = 0) {
++  if (user_index != 0) {
++    return GuitarControlMode::kController;
++  }
++  if (mode_cvar == "controller") {
++    return GuitarControlMode::kController;
++  }
++  if (mode_cvar == "guitar_strumming") {
++    return GuitarControlMode::kGuitarStrumming;
++  }
++  if (mode_cvar == "guitar_tap") {
++    return GuitarControlMode::kGuitarTap;
++  }
++  return legacy_guitar_alt ? GuitarControlMode::kGuitarStrumming
++                           : GuitarControlMode::kController;
++}
++
++constexpr bool ControlModeSupportsMotion(GuitarControlMode mode) {
++  return mode == GuitarControlMode::kGuitarStrumming ||
++         mode == GuitarControlMode::kGuitarTap;
++}
++
+ inline X_INPUT_CAPABILITIES GuitarAltCapabilities() {
+   X_INPUT_CAPABILITIES caps{};
+   caps.type = XINPUT_DEVTYPE_GAMEPAD;
+@@ -44,6 +79,19 @@ inline int16_t GuitarAltWhammy(int16_t right_x) {
+   return static_cast<int16_t>((centered + 128) * 256 - 32767);
+ }
+ 
++// Project motion Whammy carrier [0, 32767] into GH3's native Class-7 gamepad
++// rightlength range (0 when idle; [179..255] byte => rightlength (0..1] when active).
++inline int16_t GuitarTapWhammyAxis(int16_t motion_whammy) {
++  const int carrier = std::clamp(static_cast<int>(motion_whammy), 0, 32767);
++  if (carrier <= 0) {
++    return 0;
++  }
++  constexpr int kGuestDeadzone = 50;
++  constexpr int kFull = 77;
++  const int offset = kGuestDeadzone + (carrier * kFull + 32766) / 32767;
++  return static_cast<int16_t>((128 + offset) * 256 - 32767);
++}
++
+ struct GuitarMotionRange {
+   double start_deg;
+   double full_deg;
+@@ -68,4 +116,20 @@ inline X_INPUT_STATE GuitarAltState(const X_INPUT_STATE& state, GuitarMotionOutp
+   return guitar;
+ }
+ 
++// Guitar Tap keeps the native Class-7 Xbox 360 gamepad mapping (LT/LB/RB/RT/A frets,
++// no manual strumming) while injecting detached Joy-Con motion Star Power onto Back
++// (Select, rising-edge in check_for_star_power_CFunc) and motion Whammy onto right-stick
++// X (rightlength in control_whammy_pitchshift) without disturbing physical fallbacks.
++inline X_INPUT_STATE GuitarTapState(const X_INPUT_STATE& state, GuitarMotionOutput motion = {}) {
++  X_INPUT_STATE tap = state;
++  if (motion.ry == 32767) {
++    tap.gamepad.buttons = static_cast<uint16_t>(tap.gamepad.buttons) | X_INPUT_GAMEPAD_BACK;
++  }
++  const int16_t tap_rx = GuitarTapWhammyAxis(motion.whammy);
++  if (tap_rx > 0 && std::abs(static_cast<int>(static_cast<int16_t>(tap.gamepad.thumb_rx))) < tap_rx) {
++    tap.gamepad.thumb_rx = tap_rx;
++  }
++  return tap;
++}
++
+ }  // namespace rex::input
+diff --git a/include/rex/input/switch/guitar_motion_sensor.h b/include/rex/input/switch/guitar_motion_sensor.h
+index 1cea70f..e298b10 100644
+--- a/include/rex/input/switch/guitar_motion_sensor.h
++++ b/include/rex/input/switch/guitar_motion_sensor.h
+@@ -55,18 +55,25 @@ class PhysicalGuitarTilt {
+     sequence_ = sample.sampling_number;
+     latest_ns_ = now_ns;
+ 
+-    const bool fused = gesture_ == GuitarMotionGesture::kStarPower;
+     const auto& m = sample.direction.direction;
+-    const auto gravity_vector =
+-        fused ? HidVector{-m[0][2], -m[1][2], -m[2][2]} : sample.acceleration;
++    const HidVector fused_gravity{-m[0][2], -m[1][2], -m[2][2]};
++    const bool use_fused =
++        gesture_ == GuitarMotionGesture::kStarPower ||
++        (gesture_ == GuitarMotionGesture::kWhammy &&
++         NormSquared(fused_gravity) >= 0.75 * 0.75);
++    const auto gravity_vector = use_fused ? fused_gravity : sample.acceleration;
+     const double gravity = NormSquared(gravity_vector);
+     double plane_strength;
+     const double angle = GuitarGravityAngle(gravity_vector, axis_, plane_strength);
+     // A latched gesture requires neutral after loss of orientation.
+-    const auto max_pose_age_ns = gesture_ == GuitarMotionGesture::kStarPower
+-                                     ? 250'000'000 : kGuitarSensorMaxAgeNs;
++    const auto max_pose_age_ns =
++        (gesture_ == GuitarMotionGesture::kStarPower ||
++         gesture_ == GuitarMotionGesture::kWhammy)
++            ? 250'000'000
++            : kGuitarSensorMaxAgeNs;
+     if (calibrated_ && now_ns - last_pose_ns_ > max_pose_age_ns) {
+       awaiting_neutral_ = true;
++      reanchor_samples_ = 0;
+     }
+     if (!(gravity >= 0.75 * 0.75 && gravity <= 1.25 * 1.25) || plane_strength < 0.09) {
+       // Fresh transport can carry an unusable gravity vector. Release the
+@@ -85,11 +92,17 @@ class PhysicalGuitarTilt {
+       return true;
+     }
+     const double displacement = std::remainder(angle - rest_deg_, 360.0);
++    const double raw_accel_sq = NormSquared(sample.acceleration);
++    const double gyro_sq = NormSquared(sample.angular_velocity);
+     if (awaiting_neutral_) {
+       // A long gap in orientation requires a valid return to the established
+-      // rest. Returning directly in a raised pose cannot start a gesture.
+-      if (IsNeutral(displacement) &&
+-          IsQuiet(NormSquared(sample.acceleration), NormSquared(sample.angular_velocity))) {
++      // rest. For continuous Whammy, holding steady at a new neutral grip for
++      // 0.5 s also re-anchors rest so grip changes never lock out Whammy.
++      if (IsNeutral(displacement) && IsQuiet(raw_accel_sq, gyro_sq)) {
++        awaiting_neutral_ = false;
++        reanchor_samples_ = 0;
++      } else if (gesture_ == GuitarMotionGesture::kWhammy &&
++                 TrackQuietReanchor(angle, raw_accel_sq, gyro_sq, now_ns, 500'000'000)) {
+         awaiting_neutral_ = false;
+       }
+       ClearOutput();
+@@ -97,6 +110,7 @@ class PhysicalGuitarTilt {
+     }
+     const double directed = invert_ ? -displacement : displacement;
+     if (std::abs(directed) <= range_.start_deg) {
++      reanchor_samples_ = 0;
+       ClearOutput();
+       return true;
+     }
+@@ -114,6 +128,12 @@ class PhysicalGuitarTilt {
+       return true;
+     }
+     if (gesture_ == GuitarMotionGesture::kWhammy) {
++      // If the player shifted to a new resting grip (e.g. menu -> gameplay) and
++      // holds completely still for >= 3 s, adapt rest_deg_ to the new grip.
++      if (TrackQuietReanchor(angle, raw_accel_sq, gyro_sq, now_ns, 3'000'000'000)) {
++        ClearOutput();
++        return true;
++      }
+       if (directed <= 0) {
+         ClearOutput();
+       } else {
+@@ -164,7 +184,10 @@ class PhysicalGuitarTilt {
+   }
+ 
+   bool IsNeutral(double displacement) const {
+-    const double neutral_deg = gesture_ == GuitarMotionGesture::kStarPower ? range_.start_deg : 5.0;
++    const double neutral_deg =
++        (gesture_ == GuitarMotionGesture::kStarPower || gesture_ == GuitarMotionGesture::kWhammy)
++            ? range_.start_deg
++            : 5.0;
+     return std::abs(displacement) <= neutral_deg;
+   }
+ 
+@@ -178,9 +201,35 @@ class PhysicalGuitarTilt {
+     calibrated_ = false;
+     awaiting_neutral_ = false;
+     rest_samples_ = 0;
++    reanchor_samples_ = 0;
+     ClearOutput();
+   }
+ 
++  bool TrackQuietReanchor(double angle, double gravity, double gyro, uint64_t now_ns,
++                          uint64_t hold_ns) {
++    if (!IsQuiet(gravity, gyro)) {
++      reanchor_samples_ = 0;
++      return false;
++    }
++    const double offset = std::remainder(angle - reanchor_origin_deg_, 360.0);
++    if (!reanchor_samples_ || std::abs(offset) > 3.0) {
++      reanchor_origin_deg_ = angle;
++      reanchor_sum_deg_ = 0;
++      reanchor_since_ns_ = now_ns;
++      reanchor_samples_ = 1;
++      return false;
++    }
++    reanchor_sum_deg_ += offset;
++    if (++reanchor_samples_ >= 8 && now_ns - reanchor_since_ns_ >= hold_ns) {
++      rest_deg_ = std::remainder(reanchor_origin_deg_ + reanchor_sum_deg_ / reanchor_samples_,
++                                 360.0);
++      have_rest_ = true;
++      reanchor_samples_ = 0;
++      return true;
++    }
++    return false;
++  }
++
+   void LearnRest(double angle, double gravity, double gyro, uint64_t now_ns) {
+     if ((have_rest_ && !IsNeutral(std::remainder(angle - rest_deg_, 360.0))) ||
+         !IsQuiet(gravity, gyro)) {
+@@ -220,6 +269,10 @@ class PhysicalGuitarTilt {
+   unsigned rest_samples_ = 0;
+   double quiet_origin_deg_ = 0;
+   double rest_sum_deg_ = 0;
++  uint64_t reanchor_since_ns_ = 0;
++  unsigned reanchor_samples_ = 0;
++  double reanchor_origin_deg_ = 0;
++  double reanchor_sum_deg_ = 0;
+   double rest_deg_ = 0;
+   double filtered_deg_ = 0;
+   bool full_excursion_ = false;
+diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
+index 071a11f..20add45 100644
+--- a/src/input/input_system.cpp
++++ b/src/input/input_system.cpp
+@@ -37,6 +37,11 @@ extern "C" {
+ #include <rex/logging.h>
+ 
+ #if REX_PLATFORM_SWITCH
++REXCVAR_DEFINE_STRING(input_control_mode, "", "Input",
++                     "Control mode on user 0: controller, guitar_strumming, guitar_tap "
++                     "(empty falls back to input_guitar_alt)")
++    .allowed({"", "controller", "guitar_strumming", "guitar_tap"})
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+ REXCVAR_DEFINE_BOOL(input_guitar_alt, false, "Input",
+                    "Expose an XInput guitar (subtype 0x07) on user 0")
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+@@ -133,8 +138,25 @@ namespace {
+ constexpr uint32_t kSyntheticOrdinal = UINT32_MAX;
+ 
+ #if REX_PLATFORM_SWITCH
++GuitarControlMode ActiveControlMode(uint32_t user_index) {
++  return ResolveGuitarControlMode(REXCVAR_GET(input_control_mode),
++                                  REXCVAR_GET(input_guitar_alt), user_index);
++}
++
++const char* ControlModeName(GuitarControlMode mode) {
++  switch (mode) {
++    case GuitarControlMode::kGuitarStrumming:
++      return "guitar_strumming";
++    case GuitarControlMode::kGuitarTap:
++      return "guitar_tap";
++    case GuitarControlMode::kController:
++    default:
++      return "controller";
++  }
++}
++
+ bool GuitarAltEnabled(uint32_t user_index) {
+-  return UseGuitarAlt(REXCVAR_GET(input_guitar_alt), user_index);
++  return ActiveControlMode(user_index) == GuitarControlMode::kGuitarStrumming;
+ }
+ 
+ bool ConflictingGuitarMotionProviders() {
+@@ -430,8 +452,9 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+   assignment_->DevicesForUser(user_index, ids);
+ 
+ #if REX_PLATFORM_SWITCH
+-  const bool guitar = GuitarAltEnabled(user_index);
+-  const auto motion = guitar ? ConfiguredGuitarMotion(true) : GuitarMotionMode::kDisabled;
++  const auto control_mode = ActiveControlMode(user_index);
++  const bool motion_allowed = ControlModeSupportsMotion(control_mode);
++  const auto motion = motion_allowed ? ConfiguredGuitarMotion(true) : GuitarMotionMode::kDisabled;
+   nx::SwitchInputDriver* motion_driver = nullptr;
+   DeviceId motion_device = DeviceId::kInvalid;
+   if (motion == GuitarMotionMode::kPhysical) {
+@@ -480,13 +503,20 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+   } else if (motion == GuitarMotionMode::kSynthetic && any) {
+     guitar_motion.ry = SyntheticGuitarRy(merged.gamepad.thumb_ry, out_state != nullptr);
+   }
+-  if (guitar) {
++  if (control_mode == GuitarControlMode::kGuitarStrumming) {
+     if (any) {
+       merged = GuitarAltState(merged, guitar_motion);
+     }
+     if (out_state || !any) {
+       TraceGuitarAlt(user_index, any ? &merged : nullptr);
+     }
++  } else if (control_mode == GuitarControlMode::kGuitarTap) {
++    if (any) {
++      merged = GuitarTapState(merged, guitar_motion);
++    }
++    if (out_state || !any) {
++      TraceGuitarAlt(user_index, any ? &merged : nullptr);
++    }
+   }
+ #endif
+   if (!any) {
+@@ -585,16 +615,21 @@ std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
+     if (REXCVAR_GET(input_backend) == "switch") {
+       auto switch_driver = std::make_unique<nx::SwitchInputDriver>(nullptr, 0);
+       if (switch_driver->Setup() == X_STATUS_SUCCESS) {
+-        const bool guitar = GuitarAltEnabled(0);
+-        if (guitar && ConflictingGuitarMotionProviders()) {
++        const auto control_mode = ActiveControlMode(0);
++        const bool motion_allowed = ControlModeSupportsMotion(control_mode);
++        REXLOG_INFO("input: user 0 control mode={} (input_control_mode='{}', input_guitar_alt={})",
++                    ControlModeName(control_mode), REXCVAR_GET(input_control_mode),
++                    REXCVAR_GET(input_guitar_alt));
++        if (motion_allowed && ConflictingGuitarMotionProviders()) {
+           REXLOG_WARN("guitar-motion: multiple providers requested; motion disabled");
+         }
+-        if (ConfiguredGuitarMotion(guitar) == GuitarMotionMode::kPhysical) {
++        if (ConfiguredGuitarMotion(motion_allowed) == GuitarMotionMode::kPhysical) {
+           const bool enable_star_power = REXCVAR_GET(input_guitar_motion_physical_star_power);
+           const bool enable_whammy = REXCVAR_GET(input_guitar_motion_physical_whammy);
+           if (!enable_star_power && !enable_whammy) {
+             REXLOG_INFO("guitar-motion: physical motion disabled by independent channel flags "
+-                        "(star_power=false, whammy=false)");
++                        "(mode={}, star_power=false, whammy=false)",
++                        ControlModeName(control_mode));
+           } else {
+             const auto source = REXCVAR_GET(input_guitar_motion_physical_source);
+             bool sp_adjusted = false;
+@@ -623,8 +658,9 @@ std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
+                 legacy_start_deg + 10.0, 90.0);
+             using Source = nx::GuitarMotionSource;
+             REXLOG_INFO("guitar-motion: physical channels enabled "
+-                        "(star_power={}, whammy={}, sp_sens={:.2f} -> {:.1f} deg, "
++                        "(mode={}, star_power={}, whammy={}, sp_sens={:.2f} -> {:.1f} deg, "
+                         "wh_sens={:.2f} -> {:.1f}..{:.1f} deg)",
++                        ControlModeName(control_mode),
+                         enable_star_power, enable_whammy, sp_sens, star_power_deg,
+                         wh_sens, whammy_range.start_deg, whammy_range.full_deg);
+             switch_driver->StartGuitarMotion({
+diff --git a/src/input/switch/switch_input_driver.cpp b/src/input/switch/switch_input_driver.cpp
+index 1c99942..3bf1c16 100644
+--- a/src/input/switch/switch_input_driver.cpp
++++ b/src/input/switch/switch_input_driver.cpp
+@@ -311,7 +311,7 @@ class SwitchInputDriver::GuitarMotionWorker {
+       if (R_SUCCEEDED(result)) {
+         channel.handle = handles[side];
+         result = hidStartSixAxisSensor(channel.handle);
+-        if (R_SUCCEEDED(result) && !side && style == HidNpadStyleTag_NpadJoyDual) {
++        if (R_SUCCEEDED(result) && style == HidNpadStyleTag_NpadJoyDual) {
+           result = hidEnableSixAxisSensorFusion(channel.handle, true);
+           if (R_FAILED(result)) {
+             hidStopSixAxisSensor(channel.handle);

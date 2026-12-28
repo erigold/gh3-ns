@@ -18,6 +18,7 @@ def test_switch_template_contains_stock_performance_defaults():
         "gh3_mixer_pcm_credits": True,
     }
     assert {key: config[key] for key in expected} == expected
+    assert config.get("input_control_mode", "") in ("", "controller")
     assert not config.get("input_guitar_alt", False)
     assert not config.get("input_guitar_motion_physical", False)
     assert config["input_guitar_motion_whammy_sensitivity"] == 1.0
