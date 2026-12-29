@@ -15,32 +15,38 @@ This repository is a fork of [Guillerme Manhaes's original gh3-nx port](https://
 
 This repository hosts the port, Game Builder, and command-line song converter. The browser tools and their deployment live in the independent installer repository. [Installer source](https://github.com/erigold/gh3-ns-installer)
 
-## Current status
+## Current status (`0.6.0`)
 
-- The validated public-source Switch build boots in Switch Application Mode and passes a **4-game global PERF PASS** at 720p handheld (`29.952` new frames/s baseline; `29.933` new frames/s re-verified on `feature/custom-songs`, `p99` 33.63–33.67 ms, zero gaps >= 100 ms, 100% Full Combo on *Slow Ride* and *Hit Me With Your Best Shot*), with stage, HUD, controls, audio, and A/V sync verified on physical hardware.
-- First-run cold-cache gameplay (0 KiB initial cache) completes a full song in Backyard Bash with the highway and notes visible from the start, zero SD I/O stalls on the render ring thread, and all three cache layers (`0x107` pipeline manifest, NVK driver cache, and optimized SPIR-V modules) persisted automatically for subsequent launches.
-- **Custom Songs & Clone Hero Converter** are supported and verified end to end on physical Nintendo Switch using the original GH3 DLC engine: convert Clone Hero song folders (`.chart` / `.mid` + audio stems + `song.ini`) with [tools/gh3_convert.py](tools/gh3_convert.py) and drop the output folders into the Switch user data directory with no NRO recompile required.
-- The native renderer and the emulated Xenos backend are available on macOS. Use windowed mode for host tests. Resizing can stall the MoltenVK drawable.
-- The Switch performance configuration skips the bloom pass while preserving real depth-only shadow maps and properly cleared dynamic 256×512 crowd impostors (fixing the prior `gh3_native_skip_shadows` filter that skipped the crowd impostor alias clears, alongside the T24 4× alias height cap fix). Physical guitar tilt remains unverified.
+- **Validated Stock 30 FPS Performance (Combined4 PASS):** The consolidated Switch release (`0.6.0`) passes the mandatory 4-song Quickplay **Combined4** stock battery on physical Nintendo Switch OLED at **720p handheld** with verified **stock clocks** (**1020.0 MHz CPU / 460.8 MHz GPU / 1331.2 MHz MEM**): **`29.965 FPS`** aggregate across `799.437 s` (`23,984` swaps, `p95 = 33.479 ms`, `p99 = 33.590 ms`, `0` gaps `>= 100 ms`, `0` active-gameplay audio underruns, `4/4` 5-star songs, `38.6–42.7 °C` SoC). See [docs/PHASE_9.md](docs/PHASE_9.md).
+- **Automatic Shader & Pipeline Cache Preparation (`Phase 8.1`):** First-run cold-cache gameplay and Star Power activation compile missing gameplay pipelines asynchronously via a hybrid background path while automatically persisting all three cache layers (`0x107` pipeline manifest, NVK driver cache, and optimized SPIR-V modules). Corrupted SPIR-V entries are automatically validated, discarded, and regenerated without missing draw calls. See [docs/SHADER_CACHE_PREPARATION.md](docs/SHADER_CACHE_PREPARATION.md).
+- **Three Control Modes & Independent Motion Sensitivity (`Phase 8.2` / `8.2.1`):**
+  - **Controller** (default): original Xbox 360 gamepad mapping (`ZL/L/R/ZR/A` frets, no manual strum).
+  - **Guitar Strumming:** alternate guitar mapping (`A/B/Y/X/L` frets + D-Pad Up/Down manual strum + optional Joy-Con motion effects).
+  - **Guitar Tap:** standard Controller fret/chord mapping (`ZL/L/R/ZR/A`, no manual strum) combined with independent Joy-Con motion **Whammy** (with 6-DOF fused orientation) and **Star Power**, independently configurable sensitivities (`0.50`–`2.00`), and automatic recalibration on Joy-Con reconnect. See [docs/PHASE_8_2.md](docs/PHASE_8_2.md) and [docs/PHASE_8_2_1.md](docs/PHASE_8_2_1.md).
+- **Five Languages & Cross-Language Saves:** English, French, German, Italian, and Spanish are selectable via `user_language` in `gh3.toml` (or through the optional GH3-NS Launcher) while sharing a unified cross-language save profile without losing progress.
+- **Custom Songs & Clone Hero Converter:** External custom songs run through the original Xbox 360 GH3 DLC subsystem with automatic multi-song catalog merging (`_gh3ns_catalog_cache`) and no NRO recompile required. Convert Clone Hero folders via [tools/gh3_convert.py](tools/gh3_convert.py) or the [web converter](https://erigold.github.io/gh3-ns-installer/converter/).
+- **Standalone & Optional Launcher:** GH3-NS runs completely independently from Homebrew Menu (Application Mode). The optional [GH3-NS Launcher](https://github.com/erigold/gh3-ns-launcher) (`1.0.0`) adds installation verification, GUI settings, wireless custom song transfer, achievements viewer, backup/restore, and update notifications.
+- **macOS host support:** The native Vulkan renderer (MoltenVK) and emulated Xenos backend are available on Apple Silicon macOS for development and host testing (use windowed mode).
 
-## Switch performance checkpoint
+## Switch performance checkpoint (`0.6.0` stock clocks)
 
-The [December 12, 2026 PERF PASS checkpoint](docs/sessions/2026-12-12-switch-perf-pass.md) was measured on a physical Nintendo Switch OLED (Mariko) in handheld mode at **1280 × 720** internal scene and display output, with verified sys-clk clocks of **1785 MHz CPU, 614.4 MHz GPU, and 1600 MHz RAM**, NVK unified queue, a two-vblank handheld frame cap (`30 FPS` nominal), texture sign specialization enabled (`0x107` cache), the Switch achievement-toast repaint fix (`0011`), non-blocking log/cache writers (`0012` + `CacheWriterThread`), and guest job waits with `--gh3_recovery_vblank_step=2`.
+Measured on a physical **Nintendo Switch OLED (Mariko)** in **720p handheld mode** at verified **stock clocks (1020.0 MHz CPU, 460.8 MHz GPU, 1331.2 MHz MEM)** (`sys-clk` verified stock across 110 telemetry samples), using the frozen reproducible `0.6.0` NRO and default `gh3.toml` stock profile (`gh3_frame_vblanks_handheld = 2`, `gpu_specialize_texture_signs = true`, `gh3_native_async_gameplay_pipelines = true`, `gh3_recovery_vblank_step = 2`, `gh3_mixer_pcm_credits = true`):
 
-| Measurement (December 12, 2026 integrated candidate) | Result |
+| Measurement (`0.6.0` Combined4 Stock — `p9-combined4-r6`) | Result |
 | --- | --- |
-| Four complete Quickplay games (`814.6 s` active gameplay) | **29.952 new frames/s** (`24,399 / 24,437` swaps, `1.56 / 1k` misses) |
-| Frametimes across all 4 games | **33.33 ms p50**, **33.54–33.56 ms p95**, **33.63–33.69 ms p99** |
-| Tail latency and worst 1-second window | **0 gaps >= 100 ms** (`max 66.87 ms`), worst 1 s **27–29 FPS** |
-| Backyard Bash validation (*Slow Ride* / Easy) | **29.875 new frames/s**, **100% Full Combo** (`287/287`, 5★), `p99 33.69 ms` |
-| Present fence wait (including after achievements) | **0.0 ms / 10 s** (0 waits across all runs) |
-| First run with empty cache (0 KiB, Backyard Bash *Slow Ride*) | **29.175 new frames/s**, **287/287 notes completed** (highway visible from start, 0 SD stalls, 3 `0x107` cache layers saved) |
-| Thermals (60 °C safety ceiling preserved) | **45.4–46.2 °C** maximum SoC temperature (`44.9–45.5 °C` board) |
-| Audio & PCM sync | **48,323 PCM packets** (4 warm games) + **16,202** (cold), **0 invalid**, **0 logged audio errors** |
+| Four complete Quickplay games (`799.437 s` active gameplay) | **29.965 new frames/s** (`23,955 / 23,984` fresh frames; historical gate `>= 29.900 FPS`) |
+| Frametimes across all 4 games | **33.334 ms p50**, **33.479 ms p95**, **33.590 ms p99**, **66.692 ms p99.9** |
+| Tail latency & gaps | **0 gaps >= 100 ms** (`max 67.002 ms`), `29` frames `> 50 ms` (`0.12%`), worst 1 s **26–27 FPS** |
+| Song completion (Easy Quickplay replay) | **4/4 Passed, 5★ every song** (*Hit Me* 50,175 & 53,425 / 240 FC; *Slow Ride* 74,416 / 280 streak; *Talk Dirty* 93,173 / 367 streak) |
+| Clocks & Thermals (`60 °C` ceiling) | **1020.0 / 460.8 / 1331.2 MHz** (110/110 stock), **38.6–42.7 °C** SoC (`40.4–43.6 °C` board) |
+| Memory footprint | **442 MB** peak guest RAM, **3,281 MB** peak process memory |
+| Audio & PCM sync | **51,689 PCM packets**, **0 invalid**, **0 missing gameplay frames**, **0 active-gameplay underruns** |
+| Historical OC checkpoint reference | [December 12, 2026 OC PERF PASS](docs/sessions/2026-12-12-switch-perf-pass.md) · [December 20, 2026 Stock Release](docs/sessions/2026-12-20-stock-30fps-release.md) |
 
-FPS counts newly accepted frontbuffers after PM4 submit. Compared against the earlier [December 8, 2026 checkpoint](docs/sessions/2026-12-08-switch-30fps.md) (`29.85 new frames/s`, `5.16 / 1k` misses, `23 FPS` worst second, and unexplained post-achievement `66.6 ms` p99 regressions), the integrated public-source build resolves both the achievement-toast Vulkan queue contention and residual `step(2,2)` vblank overshoots while making cold-cache startup playable end to end.
+> [!NOTE]
+> Performance figures are validated specifically on Nintendo Switch OLED (Mariko) in 720p handheld mode at stock clocks. Performance on other Switch hardware revisions or resolutions is not extrapolated from these measurements.
 
-Clean-checkout verification on the public source tree passes `tools/setup_sdk.sh --check` (`16` `project8-sw` patches + `14` local patches on ReXGlue `f5337cd`), passes the host `pytest` suite (including `tests/test_custom_songs.py` catalog robustness tests), and builds a validated `NRO0` from scratch via Docker.
+Clean-checkout verification on the public source tree passes `tools/setup_sdk.sh --check` (`16` `project8-sw` patches + `21` local patches on ReXGlue `f5337cd`), passes the host `pytest` suite (`39/39`), and produces bit-for-bit reproducible `NRO0` builds.
 
 The [porting playbook](docs/porting-playbook.md) preserves the original author's October 2026 measurements and methods alongside the December 2026 Switch findings.
 
@@ -139,11 +145,22 @@ sdmc:/switch/gh3-nx/
 
 Start Homebrew Menu in **Application Mode** by holding **R** while launching an installed title. Then launch `gh3-nx.nro`. Album runs in Applet Mode and lacks the resources this port needs. The startup check confirms the SHA-256 of `game/default.xex` against the executable used for code generation.
 
-### Controls
+### Controls, Motion Sensitivity & Languages (`gh3.toml`)
 
-- macOS keyboard uses **1–5** for frets, **Up/Down** to strum, and **Enter** for Start when launched with `run-gh3.command`.
-- The public Switch build uses the ReXGlue controller mapping and the original game's gamepad layout.
-- The validated checkpoint's alternate guitar mapping used **A/B/Y/X/L** for the five frets, **Up/Down** on the D-pad to strum, **Plus** for Start, and **Minus** for Star Power.
+- **macOS keyboard:** **1–5** for frets, **Up/Down** to strum, and **Enter** for Start when launched with `run-gh3.command`.
+- **Switch control modes (`input_control_mode` in `gh3.toml`):**
+  - `"controller"` *(default for clean installs)*: standard Xbox 360 gamepad mapping (**ZL/L/R/ZR/A** frets, no manual strum, **Minus** Star Power, right stick Whammy).
+  - `"guitar_strumming"`: alternate guitar mapping (**A/B/Y/X/L** frets, **D-Pad Up/Down** manual strum, **Plus** Start, **Minus** Star Power) with optional Joy-Con motion effects.
+  - `"guitar_tap"`: standard gamepad fret/chord layout (**ZL/L/R/ZR/A**, no manual strum) with optional Joy-Con motion Whammy and Star Power.
+  - Legacy `input_guitar_alt = true` configurations continue to work automatically when `input_control_mode` is omitted or empty.
+- **Independent Joy-Con motion effects & sensitivity:**
+  - `input_guitar_motion_physical = true|false` (master switch for physical Joy-Con motion in `guitar_strumming` or `guitar_tap`).
+  - `input_guitar_motion_physical_whammy = true|false` (Joy-Con R 6-DOF tilt Whammy; fallback stick always preserved).
+  - `input_guitar_motion_physical_star_power = true|false` (Joy-Con tilt Star Power; **Minus** button always preserved).
+  - `input_guitar_motion_whammy_sensitivity = 1.0` (safe range `0.50`–`2.00`; higher values require less tilt).
+  - `input_guitar_motion_star_power_sensitivity = 1.0` (safe range `0.50`–`2.00`; higher values require less lift).
+  - Motion strumming via accelerometer/gyroscope is intentionally **not** included.
+- **Languages (`user_language` in `gh3.toml`):** `1` English, `3` German, `4` French, `5` Spanish, `6` Italian. Switching languages preserves the same save slot (`Progress`).
 
 ## Custom Songs
 
@@ -223,10 +240,12 @@ python3 tools/gh3_convert.py /path/to/song-folder --dry-run
 
 ### Known limitations
 
-- Catalog merging reads uncompressed `dl<N>_text.pak.xen` containers (matching standard Xbox 360 GH3 DLC, Onyx, and `tools/gh3_convert.py` output); compressed `.pak.xen` catalog metadata is not merged.
-- Audio must be in GH3 Xbox 360 encrypted FSB3/XMA1 format paired with a matching `.dat.xen` index.
-- If two packages define the exact same song checksum, the merger deduplicates deterministically by sorted folder name (the later folder wins).
+- **Distribution:** `gh3-nx.nro` incorporates statically recompiled guest code from your own `default.xex` and is not distributed publicly (`public_binaries_authorized: false`). Use the local build instructions or a private copy of the installer with your own dump.
+- **Hardware coverage:** 30 FPS stock performance is validated on Nintendo Switch OLED (Mariko) in 720p handheld mode (`1020 / 460.8 / 1331.2 MHz`). Other Switch revisions (Erista/Lite) and non-720p resolutions are not extrapolated from these measurements.
+- **Audio & Custom Songs:** Catalog merging reads uncompressed `dl<N>_text.pak.xen` containers (matching standard Xbox 360 GH3 DLC, Onyx, and `tools/gh3_convert.py` output); compressed `.pak.xen` catalog metadata is not merged. Audio must be in GH3 Xbox 360 encrypted FSB3/XMA1 format paired with a matching `.dat.xen` index.
+- If two custom song packages define the exact same song checksum, the merger deduplicates deterministically by sorted folder name (the later folder wins).
 - Do not manually edit `_gh3ns_catalog_cache/`; it is managed automatically by the port.
+- Physical USB/wireless guitar controllers and accelerometer-based motion strumming are not supported.
 - This repository does not distribute songs, charts, audio, or proprietary game scripts.
 
 ## How the original port was built
@@ -250,9 +269,9 @@ The initial port used an agent harness driven by short `claude -p` sessions gate
 
 **Development and validation.** [Ghidra](https://ghidra-sre.org/) and REA were used for local binary analysis. [sys-clk](https://github.com/retronx-team/sys-clk), [nxlink](https://github.com/switchbrew/switch-tools), DBI FTP, and a T16C build of [sys-botbase](https://github.com/olliz0r/sys-botbase) supported clock validation, NRO transfer, and repeatable input. [Claude Code](https://www.anthropic.com/claude-code) assisted the original port. [OpenAI Codex](https://openai.com/codex/) assisted checkpoint reconstruction, hardware validation, and consolidation. **Google Gemini / Antigravity** assisted the December 2026 PERF PASS closure, Custom Songs reverse engineering, SDK DLC fix (`0014`), catalog merger implementation, and hardware verification.
 
-## Roadmap
+## Release status
 
-With 720p Switch performance, independent Custom Songs catalog merging, and the CLI Clone Hero song converter verified on physical hardware, the next milestone is packaging the WebAssembly-ready converter core and C99 XMA1 encoder into an optional browser-based conversion UI.
+`0.6.0` is the Phase 9 consolidated release candidate pairing GH3-NS (`0.6.0`), the optional [GH3-NS Launcher](https://github.com/erigold/gh3-ns-launcher) (`1.0.0`), and the [GH3-NS Web Installer & Converter](https://erigold.github.io/gh3-ns-installer/) (`2026.12.28.1`). See [docs/PHASE_9.md](docs/PHASE_9.md) for the complete release verification report.
 
 ## License
 

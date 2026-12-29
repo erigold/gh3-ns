@@ -253,7 +253,7 @@ set(GH3_SWITCH_JOB_WAITS ON CACHE BOOL "Apply Switch job waits to 11 guest units
 set(GH3_LTO_JOBS 6 CACHE STRING "GCC LTO link/compile parallelism")
 set(GH3_NRO_NAME "Guitar Hero III: Legends of Rock" CACHE STRING "NACP title")
 set(GH3_NRO_AUTHOR "@NRO_AUTHOR@" CACHE STRING "NACP author")
-set(GH3_NRO_VERSION "0.5.0-builder" CACHE STRING "NACP version")
+set(GH3_NRO_VERSION "0.6.0-builder" CACHE STRING "NACP version")
 set(GH3_NRO_ICON "" CACHE FILEPATH "Optional custom 256x256 JPEG icon")
 
 if(NOT EXISTS "${GH3_RUNTIME_SDK}/manifest.json")
@@ -521,7 +521,7 @@ def main(argv: list[str] | None = None) -> int:
     git_sha_full = git_rev(ROOT, short=False)
     git_sha_short = git_rev(ROOT, short=True)
     sdk_sha_full = git_rev(ROOT / "sdk", short=False)
-    version = args.version or f"0.5.0-{git_sha_short}"
+    version = args.version or f"0.6.0-{git_sha_short}"
     job_waits = not args.no_job_waits
 
     args.out.mkdir(parents=True, exist_ok=True)
