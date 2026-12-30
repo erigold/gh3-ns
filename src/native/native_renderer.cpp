@@ -5470,6 +5470,8 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
   // copies in the stream. Only slots written since they were last resolved,
   // or not yet resolved this frame, are looked at again.
   const Shader::ConstantRegisterMap& vs_constants = vs->constant_register_map();
+  const bool verify_menu_vertex_ranges = targets.color[0] && targets.color[0]->width == 1280 &&
+                                        st.needed_height <= 720 && !targets.depth;
   if (fetch_words_frame != frame || fetch_words_submission != submission_number) {
     // New frame: vertex data is checked for changes again. New submission:
     // copies in older submissions may be reused, but the bookkeeping is
@@ -5521,7 +5523,13 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
       VertexRangeKey range_key = {address, bytes, known.hash};
       uint64_t found = FindRange(range_key);
       VkDeviceSize range_offset;
-      if (found != UINT64_MAX && stream_head - found < kStreamSize / 2) {
+      bool reuse = found != UINT64_MAX && stream_head - found < kStreamSize / 2;
+      // Menu quads can overwrite a small guest range while RangeHash still
+      // returns its cached hash. Keep queued draws on their original copy.
+      if (reuse && verify_menu_vertex_ranges && bytes <= 512) {
+        reuse = std::memcmp(source, stream_mapping + found % kStreamSize, bytes) == 0;
+      }
+      if (reuse) {
         range_offset = VkDeviceSize(found % kStreamSize);
         current().stream_oldest = std::min(current().stream_oldest, found);
       } else {
