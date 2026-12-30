@@ -126,6 +126,16 @@
 #include <string>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#ifdef __SWITCH__
+extern "C" uint32_t socketInitializeDefault(void);
+#endif
+#endif
+
 #include <rex/cvar.h>
 #include <rex/input/input.h>
 #include <rex/input/input_driver.h>
@@ -135,6 +145,8 @@
 
 REXCVAR_DEFINE_STRING(input_json, "", "Input",
                       "JSON array of scripted pad inputs to play back on slot 0");
+REXCVAR_DEFINE_INT32(input_udp_port, 0, "Input",
+                     "Experimental UDP port for independent P1/P2 input injection (0 = disabled)");
 REXCVAR_DEFINE_BOOL(input_poll_clock, false, "Input",
                     "Drive the replay from a per-poll virtual clock instead of host wall time, "
                     "so every entry lands on the same guest frame in every run "
@@ -1053,6 +1065,192 @@ inline std::string LoadScriptText() {
   return script;
 }
 
+#if !defined(_WIN32)
+// Experimental Phase 10.0 dual-player UDP input driver (gated behind --input_udp_port > 0).
+// Exposes P1 (synthetic -> guest user 0, merging with physical/T16C) and P2 (non-synthetic ->
+// next free ordinal, guest user 1 when Slot 0 is connected). Zero overhead when disabled.
+class UdpDualInputDriver : public rex::input::InputDriver {
+ public:
+  explicit UdpDualInputDriver(int port)
+      : rex::input::InputDriver(nullptr, 0), port_(port) {}
+
+  ~UdpDualInputDriver() override {
+    if (sock_ >= 0) {
+      close(sock_);
+      sock_ = -1;
+    }
+  }
+
+  rex::X_STATUS Setup() override {
+    if (port_ <= 0 || port_ > 65535) return X_STATUS_UNSUCCESSFUL;
+    return X_STATUS_SUCCESS;
+  }
+
+  void EnsureSocketOpen() {
+    if (sock_ >= 0 || open_failed_) return;
+    sock_ = socket(AF_INET, SOCK_DGRAM, 0);
+#ifdef __SWITCH__
+    if (sock_ < 0) {
+      (void)socketInitializeDefault();
+      sock_ = socket(AF_INET, SOCK_DGRAM, 0);
+    }
+#endif
+    if (sock_ < 0) {
+      REXLOG_ERROR("udp-dual-input: socket() failed");
+      open_failed_ = true;
+      return;
+    }
+    int reuse = 1;
+    setsockopt(sock_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    int flags = fcntl(sock_, F_GETFL, 0);
+    if (flags >= 0) fcntl(sock_, F_SETFL, flags | O_NONBLOCK);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(static_cast<uint16_t>(port_));
+    if (bind(sock_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+      REXLOG_ERROR("udp-dual-input: bind(port={}) failed", port_);
+      close(sock_);
+      sock_ = -1;
+      open_failed_ = true;
+      return;
+    }
+    REXLOG_INFO("udp-dual-input: listening on UDP port {} (P1 synthetic + P2 ordinal slot)", port_);
+  }
+
+  void EnumerateDevices(std::vector<rex::input::DeviceInfo>& out) override {
+    DrainSocket();
+    {
+      rex::input::DeviceInfo p1;
+      p1.id = kP1DeviceId;
+      p1.name = "GH3 UDP Virtual Pad P1";
+      p1.guid = "gh3-udp-p1";
+      p1.synthetic = true;
+      out.push_back(std::move(p1));
+    }
+    if (p2_connected_.load(std::memory_order_acquire)) {
+      rex::input::DeviceInfo p2;
+      p2.id = kP2DeviceId;
+      p2.name = "GH3 UDP Virtual Pad P2";
+      p2.guid = "gh3-udp-p2";
+      p2.synthetic = false;
+      out.push_back(std::move(p2));
+    }
+  }
+
+  rex::X_RESULT GetDeviceCapabilities(
+      rex::input::DeviceId id, uint32_t /*flags*/,
+      rex::input::X_INPUT_CAPABILITIES* out_caps) override {
+    if (!out_caps) return X_ERROR_BAD_ARGUMENTS;
+    if (id != kP1DeviceId &&
+        !(id == kP2DeviceId && p2_connected_.load(std::memory_order_acquire))) {
+      return X_ERROR_DEVICE_NOT_CONNECTED;
+    }
+    std::memset(out_caps, 0, sizeof(*out_caps));
+    out_caps->type = 0x01;
+    out_caps->sub_type = 0x01;
+    out_caps->flags = 0;
+    out_caps->gamepad.buttons = 0xF3FF;
+    out_caps->gamepad.left_trigger = 0xFF;
+    out_caps->gamepad.right_trigger = 0xFF;
+    out_caps->gamepad.thumb_lx = static_cast<int16_t>(0xFFFFu);
+    out_caps->gamepad.thumb_ly = static_cast<int16_t>(0xFFFFu);
+    out_caps->gamepad.thumb_rx = static_cast<int16_t>(0xFFFFu);
+    out_caps->gamepad.thumb_ry = static_cast<int16_t>(0xFFFFu);
+    return X_ERROR_SUCCESS;
+  }
+
+  rex::X_RESULT GetDeviceState(rex::input::DeviceId id,
+                               rex::input::X_INPUT_STATE* out_state) override {
+    DrainSocket();
+    int idx = -1;
+    if (id == kP1DeviceId) {
+      idx = 0;
+    } else if (id == kP2DeviceId && p2_connected_.load(std::memory_order_acquire)) {
+      idx = 1;
+    } else {
+      return X_ERROR_DEVICE_NOT_CONNECTED;
+    }
+    if (!out_state) return X_ERROR_SUCCESS;
+    std::lock_guard<std::mutex> lock(mu_);
+    *out_state = states_[idx];
+    return X_ERROR_SUCCESS;
+  }
+
+  rex::X_RESULT SetDeviceVibration(
+      rex::input::DeviceId id,
+      rex::input::X_INPUT_VIBRATION* /*vibration*/) override {
+    if (id == kP1DeviceId ||
+        (id == kP2DeviceId && p2_connected_.load(std::memory_order_acquire))) {
+      return X_ERROR_SUCCESS;
+    }
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+
+  rex::X_RESULT GetDeviceKeystroke(
+      rex::input::DeviceId id, uint32_t /*flags*/,
+      rex::input::X_INPUT_KEYSTROKE* /*out*/) override {
+    if (id == kP1DeviceId ||
+        (id == kP2DeviceId && p2_connected_.load(std::memory_order_acquire))) {
+      return X_ERROR_EMPTY;
+    }
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+
+ private:
+  static constexpr uint32_t kMagic = 0x47325049u;  // "G2PI"
+  static constexpr rex::input::DeviceId kP1DeviceId =
+      static_cast<rex::input::DeviceId>(0x4748335544503031ull);
+  static constexpr rex::input::DeviceId kP2DeviceId =
+      static_cast<rex::input::DeviceId>(0x4748335544503032ull);
+
+  void DrainSocket() {
+    std::lock_guard<std::mutex> lock(mu_);
+    EnsureSocketOpen();
+    if (sock_ < 0) return;
+    uint8_t buf[32];
+    for (int iter = 0; iter < 64; ++iter) {
+      ssize_t n = recvfrom(sock_, buf, sizeof(buf), 0, nullptr, nullptr);
+      if (n < 18) break;
+      uint32_t magic = 0;
+      std::memcpy(&magic, buf, 4);
+      if (magic != kMagic) continue;
+      uint8_t player = buf[4];
+      uint8_t flags = buf[5];
+      if (player > 1) continue;
+      if (player == 1) {
+        p2_connected_.store((flags & 1u) != 0, std::memory_order_release);
+      }
+      uint16_t buttons = 0;
+      int16_t lx = 0, ly = 0, rx = 0, ry = 0;
+      std::memcpy(&buttons, buf + 6, 2);
+      uint8_t lt = buf[8];
+      uint8_t rt = buf[9];
+      std::memcpy(&lx, buf + 10, 2);
+      std::memcpy(&ly, buf + 12, 2);
+      std::memcpy(&rx, buf + 14, 2);
+      std::memcpy(&ry, buf + 16, 2);
+      auto& st = states_[player];
+      st.packet_number = uint32_t(st.packet_number) + 1;
+      st.gamepad.buttons = buttons;
+      st.gamepad.left_trigger = lt;
+      st.gamepad.right_trigger = rt;
+      st.gamepad.thumb_lx = lx;
+      st.gamepad.thumb_ly = ly;
+      st.gamepad.thumb_rx = rx;
+      st.gamepad.thumb_ry = ry;
+    }
+  }
+
+  int port_ = 0;
+  int sock_ = -1;
+  bool open_failed_ = false;
+  std::mutex mu_;
+  rex::input::X_INPUT_STATE states_[2]{};
+  std::atomic<bool> p2_connected_{true};
+};
+#endif
+
 // Wraps config.input_factory so the scripted driver is registered alongside
 // the default drivers when --input_json/--input_json_file is set. An optional
 // poll observer is appended after scripted input; without either feature this
@@ -1066,7 +1264,8 @@ inline void Install(rex::RuntimeConfig& config, PollObserver poll_observer = {})
     // and a recording taken in the same run agree on t=0.
     (void)Origin();
     std::string script = LoadScriptText();
-    if (script.empty() && !poll_observer) {
+    int udp_port = REXCVAR_QUERY(int32_t, input_udp_port);
+    if (script.empty() && !poll_observer && udp_port <= 0) {
       return prev ? prev(tool_mode)
                   : rex::input::CreateDefaultInputSystem(tool_mode);
     }
@@ -1115,6 +1314,14 @@ inline void Install(rex::RuntimeConfig& config, PollObserver poll_observer = {})
     if (poll_observer) {
       system->AddDriver(std::make_unique<PollObserverDriver>(poll_observer));
     }
+#if !defined(_WIN32)
+    if (udp_port > 0) {
+      auto udp = std::make_unique<UdpDualInputDriver>(udp_port);
+      if (udp->Setup() == X_STATUS_SUCCESS) {
+        system->AddDriver(std::move(udp));
+      }
+    }
+#endif
     return system;
   };
 }

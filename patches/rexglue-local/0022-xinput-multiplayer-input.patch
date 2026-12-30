@@ -1,0 +1,722 @@
+diff --git a/include/rex/input/guitar_alt.h b/include/rex/input/guitar_alt.h
+index cfeb25ab..5432c884 100644
+--- a/include/rex/input/guitar_alt.h
++++ b/include/rex/input/guitar_alt.h
+@@ -14,6 +14,7 @@ enum class GuitarControlMode {
+   kGuitarTap,
+ };
+ 
++constexpr uint32_t kMaxGuitarControlUsers = 2;
+ constexpr uint8_t kGuitarAltSubtype = 0x07;
+ constexpr int16_t kGuitarAltRestRy = 32767 - 179 * 256;
+ constexpr uint16_t kGuitarAltButtons =
+@@ -24,16 +25,18 @@ constexpr uint16_t kGuitarAltButtons =
+     X_INPUT_GAMEPAD_START | X_INPUT_GAMEPAD_BACK;
+ 
+ constexpr bool UseGuitarAlt(bool enabled, uint32_t user_index) {
+-  return enabled && user_index == 0;
++  return enabled && user_index < kMaxGuitarControlUsers;
+ }
+ 
+ // Explicit input_control_mode takes precedence over legacy input_guitar_alt.
+ // When input_control_mode is empty/absent, legacy input_guitar_alt preserves
+ // Controller (false) or Guitar Strumming (true) for existing installations.
++// Global gh3.toml settings apply to local multiplayer players 0..1 while
++// keeping per-player input and sensor states strictly independent.
+ constexpr GuitarControlMode ResolveGuitarControlMode(std::string_view mode_cvar,
+                                                      bool legacy_guitar_alt,
+                                                      uint32_t user_index = 0) {
+-  if (user_index != 0) {
++  if (user_index >= kMaxGuitarControlUsers) {
+     return GuitarControlMode::kController;
+   }
+   if (mode_cvar == "controller") {
+diff --git a/include/rex/input/input_system.h b/include/rex/input/input_system.h
+index 1cb3faa5..180e608f 100644
+--- a/include/rex/input/input_system.h
++++ b/include/rex/input/input_system.h
+@@ -47,6 +47,13 @@ class InputSystem : public system::IInputSystem {
+   X_RESULT SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration);
+   X_RESULT GetKeystroke(uint32_t user_index, uint32_t flags, X_INPUT_KEYSTROKE* out_keystroke);
+ 
++#if REX_PLATFORM_SWITCH
++  /// Launches the native Switch Change Grip/Order applet if a SwitchInputDriver
++  /// is registered, then refreshes device enumeration and slot assignments.
++  bool ShowControllerSupport(uint8_t min_players, uint8_t max_players,
++                             uint8_t* out_player_count = nullptr);
++#endif
++
+  private:
+   /// Re-enumerates every driver and notifies the assignment when the set
+   /// changed.
+diff --git a/include/rex/input/switch/switch_input_driver.h b/include/rex/input/switch/switch_input_driver.h
+index d0f28584..4f833c6d 100644
+--- a/include/rex/input/switch/switch_input_driver.h
++++ b/include/rex/input/switch/switch_input_driver.h
+@@ -55,6 +55,13 @@ class SwitchInputDriver final : public InputDriver {
+   void StartGuitarMotion(GuitarMotionOptions options);
+   GuitarMotionOutput ReadGuitarMotion(DeviceId id);
+ 
++  // Launches the native Nintendo Switch Change Grip/Order LibraryApplet when
++  // running in Application Mode, refreshes Npad slots and neutralizes held
++  // buttons on return so applet confirmation/cancellation cannot leak into game
++  // menus. Returns true if the applet completed with at least min_players.
++  bool ShowControllerSupport(uint8_t min_players, uint8_t max_players,
++                             uint8_t* out_player_count = nullptr);
++
+   void EnumerateDevices(std::vector<DeviceInfo>& out) override;
+   X_RESULT GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) override;
+   X_RESULT GetDeviceCapabilities(DeviceId id, uint32_t flags,
+diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
+index 20add45f..86a03f22 100644
+--- a/src/input/input_system.cpp
++++ b/src/input/input_system.cpp
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include <algorithm>
++#include <array>
+ #include <atomic>
+ #include <cmath>
+ 
+@@ -188,54 +189,65 @@ GuitarMotionRange WhammyRange() {
+       REXCVAR_GET(input_guitar_motion_whammy_sensitivity));
+ }
+ 
+-int16_t SyntheticGuitarRy(int16_t carrier, bool trace) {
++int16_t SyntheticGuitarRy(uint32_t user_index, int16_t carrier, bool trace) {
+   const auto sample = GuitarSyntheticSixAxis(carrier);
+   const int16_t ry = GuitarRyFromSyntheticSixAxis(sample, {
+       REXCVAR_GET(input_guitar_motion_start_deg), REXCVAR_GET(input_guitar_motion_full_deg)});
+-  if (trace && REXCVAR_GET(input_guitar_alt_trace)) {
+-    static std::atomic<int32_t> last_carrier{INT32_MIN};
+-    if (last_carrier.exchange(carrier, std::memory_order_relaxed) != carrier) {
+-      REXLOG_INFO("guitar-motion: carrier={} pitch_deg={:.3f} ry={}",
+-                  carrier, static_cast<double>(sample.angle.x) * 360.0, ry);
++  if (trace && REXCVAR_GET(input_guitar_alt_trace) && user_index < kMaxGuestUsers) {
++    static std::array<std::atomic<int32_t>, kMaxGuestUsers> last_carrier = {
++        INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN};
++    if (last_carrier[user_index].exchange(carrier, std::memory_order_relaxed) != carrier) {
++      REXLOG_INFO("guitar-motion: user={} carrier={} pitch_deg={:.3f} ry={}",
++                  user_index, carrier, static_cast<double>(sample.angle.x) * 360.0, ry);
+     }
+   }
+   return ry;
+ }
+ 
+-GuitarMotionOutput ReadDualSyntheticMotion(const X_INPUT_GAMEPAD* raw, bool trace) {
+-  static std::mutex mutex;
+-  static nx::SyntheticDualGuitarMotion motion(
+-      ApplyStarPowerSensitivity(REXCVAR_GET(input_guitar_motion_star_power_deg),
+-                                REXCVAR_GET(input_guitar_motion_star_power_sensitivity),
+-                                15.0, 90.0),
+-      WhammyRange(),
+-      REXCVAR_GET(input_guitar_motion_physical_star_power),
+-      REXCVAR_GET(input_guitar_motion_physical_whammy));
+-  static uint32_t last_output = UINT32_MAX;
+-  std::unique_lock lock(mutex, std::try_to_lock);
++GuitarMotionOutput ReadDualSyntheticMotion(uint32_t user_index, const X_INPUT_GAMEPAD* raw,
++                                           bool trace) {
++  if (user_index >= kMaxGuestUsers) {
++    return {};
++  }
++  static std::array<std::mutex, kMaxGuestUsers> mutexes;
++  static std::array<std::unique_ptr<nx::SyntheticDualGuitarMotion>, kMaxGuestUsers> motions;
++  static std::array<uint32_t, kMaxGuestUsers> last_outputs = {
++      UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
++  std::unique_lock lock(mutexes[user_index], std::try_to_lock);
+   if (!lock.owns_lock()) {
+     return {};
+   }
++  auto& motion = motions[user_index];
++  if (!motion) {
++    motion = std::make_unique<nx::SyntheticDualGuitarMotion>(
++        ApplyStarPowerSensitivity(REXCVAR_GET(input_guitar_motion_star_power_deg),
++                                  REXCVAR_GET(input_guitar_motion_star_power_sensitivity),
++                                  15.0, 90.0),
++        WhammyRange(),
++        REXCVAR_GET(input_guitar_motion_physical_star_power),
++        REXCVAR_GET(input_guitar_motion_physical_whammy));
++  }
+   if (!raw) {
+-    motion.Reset();
+-    last_output = UINT32_MAX;
++    motion->Reset();
++    last_outputs[user_index] = UINT32_MAX;
+     return {};
+   }
+   const auto now_ns = armTicksToNs(armGetSystemTick());
+-  const auto output = motion.Update(*raw, now_ns);
++  const auto output = motion->Update(*raw, now_ns);
+   if (trace && REXCVAR_GET(input_guitar_alt_trace)) {
+     const uint32_t packed = uint32_t(uint16_t(output.ry)) << 16 | uint16_t(output.whammy);
+-    if (packed != last_output) {
+-      last_output = packed;
+-      REXLOG_INFO("guitar-dual-synthetic: ly={} lx={} ry={} whammy={}",
+-                  int16_t(raw->thumb_ly), int16_t(raw->thumb_lx), output.ry, output.whammy);
++    if (packed != last_outputs[user_index]) {
++      last_outputs[user_index] = packed;
++      REXLOG_INFO("guitar-dual-synthetic: user={} ly={} lx={} ry={} whammy={}",
++                  user_index, int16_t(raw->thumb_ly), int16_t(raw->thumb_lx),
++                  output.ry, output.whammy);
+     }
+   }
+   return output;
+ }
+ 
+ void TraceGuitarAlt(uint32_t user_index, const X_INPUT_STATE* state) {
+-  if (!REXCVAR_GET(input_guitar_alt_trace)) {
++  if (!REXCVAR_GET(input_guitar_alt_trace) || user_index >= kMaxGuestUsers) {
+     return;
+   }
+   uint32_t sample = UINT32_MAX;
+@@ -243,8 +255,9 @@ void TraceGuitarAlt(uint32_t user_index, const X_INPUT_STATE* state) {
+     const uint32_t rx = static_cast<uint16_t>(state->gamepad.thumb_rx);
+     sample = (rx << 16) | static_cast<uint16_t>(state->gamepad.buttons);
+   }
+-  static std::atomic<uint32_t> last_sample{UINT32_MAX};
+-  if (last_sample.exchange(sample, std::memory_order_relaxed) != sample) {
++  static std::array<std::atomic<uint32_t>, kMaxGuestUsers> last_samples = {
++      UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
++  if (last_samples[user_index].exchange(sample, std::memory_order_relaxed) != sample) {
+     if (!state) {
+       REXLOG_INFO("guitar-alt: user={} disconnected", user_index);
+     } else {
+@@ -495,13 +508,14 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+ 
+ #if REX_PLATFORM_SWITCH
+   GuitarMotionOutput guitar_motion{};
+-  if (motion_driver) {
++  if (motion_driver && motion_device != DeviceId::kInvalid) {
+     guitar_motion = motion_driver->ReadGuitarMotion(motion_device);
+   }
+   if (motion == GuitarMotionMode::kDualSynthetic) {
+-    guitar_motion = ReadDualSyntheticMotion(any ? &merged.gamepad : nullptr, out_state != nullptr);
++    guitar_motion =
++        ReadDualSyntheticMotion(user_index, any ? &merged.gamepad : nullptr, out_state != nullptr);
+   } else if (motion == GuitarMotionMode::kSynthetic && any) {
+-    guitar_motion.ry = SyntheticGuitarRy(merged.gamepad.thumb_ry, out_state != nullptr);
++    guitar_motion.ry = SyntheticGuitarRy(user_index, merged.gamepad.thumb_ry, out_state != nullptr);
+   }
+   if (control_mode == GuitarControlMode::kGuitarStrumming) {
+     if (any) {
+@@ -598,6 +612,25 @@ X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
+   return any_connected ? X_ERROR_EMPTY : X_ERROR_DEVICE_NOT_CONNECTED;
+ }
+ 
++#if REX_PLATFORM_SWITCH
++bool InputSystem::ShowControllerSupport(uint8_t min_players, uint8_t max_players,
++                                        uint8_t* out_player_count) {
++  nx::SwitchInputDriver* switch_driver = nullptr;
++  for (const auto& driver : drivers_) {
++    switch_driver = dynamic_cast<nx::SwitchInputDriver*>(driver.get());
++    if (switch_driver) {
++      break;
++    }
++  }
++  if (!switch_driver) {
++    return false;
++  }
++  const bool ok = switch_driver->ShowControllerSupport(min_players, max_players, out_player_count);
++  RefreshDevices();
++  return ok;
++}
++#endif
++
+ std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
+   auto input = std::make_unique<InputSystem>(nullptr);
+ 
+@@ -617,7 +650,7 @@ std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
+       if (switch_driver->Setup() == X_STATUS_SUCCESS) {
+         const auto control_mode = ActiveControlMode(0);
+         const bool motion_allowed = ControlModeSupportsMotion(control_mode);
+-        REXLOG_INFO("input: user 0 control mode={} (input_control_mode='{}', input_guitar_alt={})",
++        REXLOG_INFO("input: users 0..1 control mode={} (input_control_mode='{}', input_guitar_alt={})",
+                     ControlModeName(control_mode), REXCVAR_GET(input_control_mode),
+                     REXCVAR_GET(input_guitar_alt));
+         if (motion_allowed && ConflictingGuitarMotionProviders()) {
+diff --git a/src/input/switch/switch_input_driver.cpp b/src/input/switch/switch_input_driver.cpp
+index 3bf1c16b..1bbe1d76 100644
+--- a/src/input/switch/switch_input_driver.cpp
++++ b/src/input/switch/switch_input_driver.cpp
+@@ -188,6 +188,9 @@ struct SwitchInputDriver::Slot {
+   X_INPUT_STATE state{};
+   bool state_changed = false;
+   bool is_active = true;
++  // Suppresses held buttons right after returning from a native system applet
++  // (e.g. Change Grip/Order) until all buttons are released.
++  bool suppress_until_release = false;
+ 
+   /*
+    * One bit per menu shortcut, so it fires only on press and not while held.
+@@ -230,30 +233,35 @@ class SwitchInputDriver::GuitarMotionWorker {
+ 
+   GuitarMotionSource preference() const { return options_.source; }
+ 
+-  // Called with the driver's mutex. A new epoch also covers A -> none -> A
+-  // between worker ticks, so a restored selection cannot see stale tilt.
+-  GuitarMotionOutput Read(uint64_t device) {
+-    if (device != last_device_) {
+-      last_device_ = device;
+-      ++source_epoch_;
+-      requested_.store(device ? (uint64_t(source_epoch_) << 16) | (device & 0xffff) : 0);
++  // Called with the driver's mutex. Each Npad slot (0..kSlotCount-1) maintains
++  // an independent epoch, seqlock publication, SixAxis handles and calibration.
++  GuitarMotionOutput Read(size_t slot_index, uint64_t device) {
++    if (slot_index >= kSlotCount) {
++      return {};
++    }
++    auto& slot = slots_[slot_index];
++    if (device != slot.last_device) {
++      slot.last_device = device;
++      ++slot.source_epoch;
++      slot.requested.store(
++          device ? (uint64_t(slot.source_epoch) << 16) | (device & 0xffff) : 0);
+     }
+-    const auto source = requested_.load();
++    const auto source = slot.requested.load();
+     if (!source) {
+       return {};
+     }
+     // One seqlock attempt keeps this read nonblocking. Check freshness of
+     // each side independently, including when the worker is delayed in IPC.
+-    const auto sequence = publication_sequence_.load();
++    const auto sequence = slot.publication_sequence.load();
+     if (sequence & 1) {
+       return {};
+     }
+-    const auto published_source = published_source_.load();
+-    const auto output = publication_.load();
+-    const auto left_ns = published_left_ns_.load();
+-    const auto right_ns = published_right_ns_.load();
++    const auto published_source = slot.published_source.load();
++    const auto output = slot.publication.load();
++    const auto left_ns = slot.published_left_ns.load();
++    const auto right_ns = slot.published_right_ns.load();
+     const auto now = Now();
+-    if (publication_sequence_.load() != sequence || published_source != source) {
++    if (slot.publication_sequence.load() != sequence || published_source != source) {
+       return {};
+     }
+     return {
+@@ -266,6 +274,21 @@ class SwitchInputDriver::GuitarMotionWorker {
+     };
+   }
+ 
++  // Called with the driver's mutex when a physical slot disconnects or is
++  // reordered by Change Grip/Order so its sensor handles close promptly and
++  // recalibrate cleanly on reconnect without affecting other slots.
++  void ClearSlot(size_t slot_index) {
++    if (slot_index >= kSlotCount) {
++      return;
++    }
++    auto& slot = slots_[slot_index];
++    if (slot.last_device != 0 || slot.requested.load() != 0) {
++      slot.last_device = 0;
++      ++slot.source_epoch;
++      slot.requested.store(0);
++    }
++  }
++
+  private:
+   static uint64_t Now() { return armTicksToNs(armGetSystemTick()); }
+ 
+@@ -287,16 +310,28 @@ class SwitchInputDriver::GuitarMotionWorker {
+     }
+   };
+ 
+-  void Publish(uint64_t source, GuitarMotionOutput output, uint64_t left_ns, uint64_t right_ns) {
+-    publication_sequence_.fetch_add(1);
+-    published_source_.store(source);
+-    publication_.store(uint32_t(uint16_t(output.whammy)) << 16 | uint16_t(output.ry));
+-    published_left_ns_.store(left_ns);
+-    published_right_ns_.store(right_ns);
+-    publication_sequence_.fetch_add(1);
++  struct SlotShared {
++    uint64_t last_device = 0;
++    uint32_t source_epoch = 0;
++    std::atomic<uint64_t> requested{0};
++    std::atomic<uint64_t> publication_sequence{0};
++    std::atomic<uint64_t> published_source{0};
++    std::atomic<uint32_t> publication{0};
++    std::atomic<uint64_t> published_left_ns{0};
++    std::atomic<uint64_t> published_right_ns{0};
++  };
++
++  void Publish(SlotShared& slot, uint64_t source, GuitarMotionOutput output,
++               uint64_t left_ns, uint64_t right_ns) {
++    slot.publication_sequence.fetch_add(1);
++    slot.published_source.store(source);
++    slot.publication.store(uint32_t(uint16_t(output.whammy)) << 16 | uint16_t(output.ry));
++    slot.published_left_ns.store(left_ns);
++    slot.published_right_ns.store(right_ns);
++    slot.publication_sequence.fetch_add(1);
+   }
+ 
+-  void PollChannel(Channel& channel, HidNpadIdType id, HidNpadStyleTag style,
++  void PollChannel(size_t slot_index, Channel& channel, HidNpadIdType id, HidNpadStyleTag style,
+                    unsigned side, bool present, uint64_t now) const {
+     if (!present) {
+       if (channel.open || channel.next_open_ns) {
+@@ -322,8 +357,8 @@ class SwitchInputDriver::GuitarMotionWorker {
+       channel.opened_ns = Now();
+       channel.next_open_ns = channel.opened_ns + 500'000'000;
+       if (options_.trace) {
+-        REXLOG_INFO("guitar-sensor: side={} start=0x{:08X} handle=0x{:08X}",
+-                    side ? "R" : "L", result, channel.handle.type_value);
++        REXLOG_INFO("guitar-sensor: slot={} side={} start=0x{:08X} handle=0x{:08X}",
++                    slot_index, side ? "R" : "L", result, channel.handle.type_value);
+       }
+     }
+     if (!channel.open) {
+@@ -337,7 +372,8 @@ class SwitchInputDriver::GuitarMotionWorker {
+       channel.Close(true);
+       channel.next_open_ns = sampled_at + 500'000'000;
+       if (options_.trace) {
+-        REXLOG_INFO("guitar-sensor: side={} sample stream stopped", side ? "R" : "L");
++        REXLOG_INFO("guitar-sensor: slot={} side={} sample stream stopped",
++                    slot_index, side ? "R" : "L");
+       }
+       return;
+     }
+@@ -349,12 +385,12 @@ class SwitchInputDriver::GuitarMotionWorker {
+       const auto x = GuitarGravityAngle(a, GuitarMotionAxis::kX, px);
+       const auto y = GuitarGravityAngle(a, GuitarMotionAxis::kY, py);
+       const auto z = GuitarGravityAngle(a, GuitarMotionAxis::kZ, pz);
+-      REXLOG_INFO("guitar-sensor: side={} seq={} valid={} calibrated={} "
++      REXLOG_INFO("guitar-sensor: slot={} side={} seq={} valid={} calibrated={} "
+                   "angles_deg=({:.1f},{:.1f},{:.1f}) plane_g2=({:.2f},{:.2f},{:.2f}) "
+                   "gyro_tps=({:.2f},{:.2f},{:.2f}) rest_deg={:.1f} relative_deg={:.1f} "
+                   "output={} awaiting_neutral={}",
+-                  side ? "R" : "L", sample.sampling_number, valid, channel.tilt.calibrated(),
+-                  x, y, z, px, py, pz, gyro.x, gyro.y, gyro.z,
++                  slot_index, side ? "R" : "L", sample.sampling_number, valid,
++                  channel.tilt.calibrated(), x, y, z, px, py, pz, gyro.x, gyro.y, gyro.z,
+                   channel.tilt.rest_deg(), channel.tilt.pitch_deg(),
+                   side ? channel.tilt.Whammy(sampled_at) : channel.tilt.Ry(sampled_at),
+                   channel.tilt.awaiting_neutral());
+@@ -362,75 +398,93 @@ class SwitchInputDriver::GuitarMotionWorker {
+   }
+ 
+   void Run() {
+-    Channel left{{{options_.start_deg, options_.full_deg}, options_.axis, options_.invert,
+-                  GuitarMotionGesture::kLegacyTilt}};
+-    Channel right{{options_.whammy_range, options_.right_axis, options_.right_invert,
+-                   GuitarMotionGesture::kWhammy}};
+-    uint64_t source = 0;
+-    uint64_t layout = 0;
++    struct WorkerSlot {
++      Channel left;
++      Channel right;
++      uint64_t source = 0;
++      uint64_t layout = 0;
++    };
++    std::vector<WorkerSlot> worker_slots;
++    worker_slots.reserve(kSlotCount);
++    for (size_t i = 0; i < kSlotCount; ++i) {
++      worker_slots.push_back(WorkerSlot{
++          Channel{{{options_.start_deg, options_.full_deg}, options_.axis, options_.invert,
++                   GuitarMotionGesture::kLegacyTilt}},
++          Channel{{options_.whammy_range, options_.right_axis, options_.right_invert,
++                   GuitarMotionGesture::kWhammy}},
++          0,
++          0,
++      });
++    }
++
+     while (!stop_.load()) {
+-      const auto requested = requested_.load();
+-      if (source != requested) {
+-        left.Close(false);
+-        right.Close(false);
+-        source = requested;
+-        const auto next_layout = source & 0xffff;
+-        if (next_layout && next_layout != layout) {
+-          layout = next_layout;
+-          const bool dual = (layout & 0xff) == HidNpadStyleTag_NpadJoyDual;
+-          // The detached grip can settle about 12 degrees from initial rest.
+-          const double neutral_deg = std::min(15.0, options_.star_power_deg - 5.0);
+-          left.tilt = PhysicalGuitarTilt(
+-              dual ? GuitarMotionRange{neutral_deg, options_.star_power_deg}
+-                   : GuitarMotionRange{options_.start_deg, options_.full_deg},
+-              options_.axis, options_.invert,
+-              dual ? GuitarMotionGesture::kStarPower : GuitarMotionGesture::kLegacyTilt);
+-          right.tilt.Reset();
+-        }
+-        if (options_.trace) {
+-          REXLOG_INFO("guitar-sensor: source={} style=0x{:02X}",
+-                      (source >> 8) & 0xff, source & 0xff);
+-        }
+-      }
+-      if (source) {
+-        const auto id = static_cast<HidNpadIdType>((source >> 8) & 0xff);
+-        const auto style = static_cast<HidNpadStyleTag>(source & 0xff);
+-        const bool dual = style == HidNpadStyleTag_NpadJoyDual;
+-        HidNpadJoyDualState pad{};
+-        if (dual) {
+-          hidGetNpadStatesJoyDual(id, &pad, 1);
+-        }
+-        const auto now = Now();
+-        if (options_.enable_star_power) {
+-          PollChannel(left, id, style, 0,
+-                      !dual || (pad.attributes & HidNpadAttribute_IsLeftConnected), now);
++      bool any_active = false;
++      for (size_t i = 0; i < kSlotCount; ++i) {
++        auto& shared = slots_[i];
++        auto& ws = worker_slots[i];
++        const auto requested = shared.requested.load();
++        if (ws.source != requested) {
++          ws.left.Close(false);
++          ws.right.Close(false);
++          ws.source = requested;
++          const auto next_layout = ws.source & 0xffff;
++          if (next_layout && next_layout != ws.layout) {
++            ws.layout = next_layout;
++            const bool dual = (ws.layout & 0xff) == HidNpadStyleTag_NpadJoyDual;
++            // The detached grip can settle about 12 degrees from initial rest.
++            const double neutral_deg = std::min(15.0, options_.star_power_deg - 5.0);
++            ws.left.tilt = PhysicalGuitarTilt(
++                dual ? GuitarMotionRange{neutral_deg, options_.star_power_deg}
++                     : GuitarMotionRange{options_.start_deg, options_.full_deg},
++                options_.axis, options_.invert,
++                dual ? GuitarMotionGesture::kStarPower : GuitarMotionGesture::kLegacyTilt);
++            ws.right.tilt.Reset();
++          } else if (!next_layout) {
++            ws.layout = 0;
++          }
++          if (options_.trace) {
++            REXLOG_INFO("guitar-sensor: slot={} source={} style=0x{:02X}",
++                        i, (ws.source >> 8) & 0xff, ws.source & 0xff);
++          }
+         }
+-        if (dual && options_.enable_whammy) {
+-          PollChannel(right, id, style, 1, pad.attributes & HidNpadAttribute_IsRightConnected, now);
++        if (ws.source) {
++          any_active = true;
++          const auto id = static_cast<HidNpadIdType>((ws.source >> 8) & 0xff);
++          const auto style = static_cast<HidNpadStyleTag>(ws.source & 0xff);
++          const bool dual = style == HidNpadStyleTag_NpadJoyDual;
++          HidNpadJoyDualState pad{};
++          if (dual) {
++            hidGetNpadStatesJoyDual(id, &pad, 1);
++          }
++          const auto now = Now();
++          if (options_.enable_star_power) {
++            PollChannel(i, ws.left, id, style, 0,
++                        !dual || (pad.attributes & HidNpadAttribute_IsLeftConnected), now);
++          }
++          if (dual && options_.enable_whammy) {
++            PollChannel(i, ws.right, id, style, 1,
++                        pad.attributes & HidNpadAttribute_IsRightConnected, now);
++          }
++          const auto published_at = Now();
++          Publish(shared, ws.source,
++                  {options_.enable_star_power ? ws.left.tilt.Ry(published_at) : kGuitarAltRestRy,
++                   (dual && options_.enable_whammy) ? ws.right.tilt.Whammy(published_at)
++                                                    : int16_t{0}},
++                  options_.enable_star_power ? ws.left.tilt.last_sample_ns() : 0,
++                  (dual && options_.enable_whammy) ? ws.right.tilt.last_sample_ns() : 0);
+         }
+-        const auto published_at = Now();
+-        Publish(source,
+-                {options_.enable_star_power ? left.tilt.Ry(published_at) : kGuitarAltRestRy,
+-                 (dual && options_.enable_whammy) ? right.tilt.Whammy(published_at) : int16_t{0}},
+-                options_.enable_star_power ? left.tilt.last_sample_ns() : 0,
+-                (dual && options_.enable_whammy) ? right.tilt.last_sample_ns() : 0);
+       }
+-      svcSleepThread(source ? 16'000'000 : 50'000'000);
++      svcSleepThread(any_active ? 16'000'000 : 50'000'000);
++    }
++    for (auto& ws : worker_slots) {
++      ws.left.Close();
++      ws.right.Close();
+     }
+-    left.Close();
+-    right.Close();
+   }
+ 
+   GuitarMotionOptions options_;
+-  uint64_t last_device_ = 0;
+-  uint32_t source_epoch_ = 0;
+   std::atomic<bool> stop_{false};
+-  std::atomic<uint64_t> requested_{0};
+-  std::atomic<uint64_t> publication_sequence_{0};
+-  std::atomic<uint64_t> published_source_{0};
+-  std::atomic<uint32_t> publication_{0};
+-  std::atomic<uint64_t> published_left_ns_{0};
+-  std::atomic<uint64_t> published_right_ns_{0};
++  std::array<SlotShared, kSlotCount> slots_{};
+   std::thread thread_;
+ };
+ 
+@@ -439,7 +493,11 @@ void SwitchInputDriver::StartGuitarMotion(GuitarMotionOptions options) {
+ }
+ 
+ GuitarMotionOutput SwitchInputDriver::ReadGuitarMotion(DeviceId id) {
+-  if (!guitar_motion_) {
++  if (!guitar_motion_ || id == DeviceId::kInvalid) {
++    return {};
++  }
++  const auto slot_index = static_cast<uint64_t>(id) & 0xff;
++  if (slot_index >= slots_.size()) {
+     return {};
+   }
+   std::unique_lock lock(mutex_, std::try_to_lock);
+@@ -447,13 +505,14 @@ GuitarMotionOutput SwitchInputDriver::ReadGuitarMotion(DeviceId id) {
+     return {};
+   }
+   uint64_t source = 0;
+-  const auto slot_index = static_cast<uint64_t>(id) & 0xff;
+-  const auto* slot = slot_index < slots_.size() ? slots_[slot_index].get() : nullptr;
+-  if (slot && id != DeviceId::kInvalid && slot->connected && slot->id == id && slot->is_active) {
++  const auto* slot = slots_[slot_index].get();
++  if (slot && slot->connected && slot->id == id && slot->is_active) {
+     const auto preference = guitar_motion_->preference();
+     auto npad = slot->npad_id;
+-    if (preference == GuitarMotionSource::kHandheld ||
+-        (preference == GuitarMotionSource::kAuto && padIsHandheld(&slot->pad))) {
++    // Only slot 0 merges Handheld with Player 1; slots 1..3 are external pads.
++    if (slot_index == 0 &&
++        (preference == GuitarMotionSource::kHandheld ||
++         (preference == GuitarMotionSource::kAuto && padIsHandheld(&slot->pad)))) {
+       npad = HidNpadIdType_Handheld;
+     }
+     const auto styles = padIsNpadActive(&slot->pad, npad) ? hidGetNpadStyleSet(npad) : 0;
+@@ -469,7 +528,79 @@ GuitarMotionOutput SwitchInputDriver::ReadGuitarMotion(DeviceId id) {
+       }
+     }
+   }
+-  return guitar_motion_->Read(source);
++  return guitar_motion_->Read(slot_index, source);
++}
++
++bool SwitchInputDriver::ShowControllerSupport(uint8_t min_players, uint8_t max_players,
++                                              uint8_t* out_player_count) {
++  if (!initialized_) {
++    return false;
++  }
++  if (appletGetAppletType() != AppletType_Application) {
++    REXLOG_WARN("SwitchInputDriver: skipping Change Grip/Order applet outside Application Mode");
++    return false;
++  }
++
++  HidLaControllerSupportArg arg{};
++  hidLaCreateControllerSupportArg(&arg);
++  arg.hdr.player_count_min = static_cast<s8>(std::clamp<uint8_t>(min_players, 1, kSlotCount));
++  arg.hdr.player_count_max = static_cast<s8>(std::clamp<uint8_t>(max_players, min_players, kSlotCount));
++  arg.hdr.enable_take_over_connection = 1;
++  arg.hdr.enable_left_justify = 1;
++  arg.hdr.enable_permit_joy_dual = 1;
++  arg.hdr.enable_single_mode = 0;
++
++  HidLaControllerSupportResultInfo result{};
++  REXLOG_INFO("SwitchInputDriver: launching native Change Grip/Order applet (min={}, max={})",
++              int(arg.hdr.player_count_min), int(arg.hdr.player_count_max));
++  // Use the system Change Grip/Order path (flag=false -> in-app style without
++  // qlaunch startup sound). On HOS 22.x in handheld/takeover mode, the plain
++  // hidLaShowControllerSupport() call exits immediately with 0x5D59 without
++  // presenting the UI, whereas hidLaShowControllerSupportForSystem(..., false)
++  // presents the native Change Grip/Order screen cleanly.
++  const Result rc = hidLaShowControllerSupportForSystem(&result, &arg, false);
++  const bool ok = R_SUCCEEDED(rc) && result.player_count >= arg.hdr.player_count_min;
++  if (out_player_count) {
++    *out_player_count = R_SUCCEEDED(rc) && result.player_count > 0
++                            ? static_cast<uint8_t>(result.player_count)
++                            : 0;
++  }
++  REXLOG_INFO("SwitchInputDriver: Change Grip/Order returned rc=0x{:08X} players={} selected=0x{:X} ok={}",
++              rc, int(result.player_count), result.selected_id, ok);
++
++  // Re-enumerate all slots cleanly after the applet returns. Only bump device
++  // IDs when the user confirmed or a slot's connection state actually changed,
++  // so cancelling the applet preserves P1's existing assignment while still
++  // neutralizing held buttons and recalibrating reordered/reconnected slots.
++  std::lock_guard<std::mutex> lock(mutex_);
++  for (size_t i = 0; i < kSlotCount; ++i) {
++    Slot& slot = *slots_[i];
++    const bool was_connected = slot.connected;
++    padUpdate(&slot.pad);
++    const bool connected = padIsConnected(&slot.pad);
++    slot.connected = connected;
++    slot.state = {};
++    slot.state_changed = true;
++    slot.key_buttons = 0;
++    slot.repeat_state = RepeatState::kIdle;
++    if (connected) {
++      if (ok || !was_connected || slot.id == DeviceId::kInvalid) {
++        slot.id = DeviceId((uint64_t(++connection_counter_) << 32) | (kDeviceIdTag << 8) | i);
++        slot.vibration_count = 0;
++        slot.vibration_sent = false;
++      }
++      slot.suppress_until_release = (padGetButtons(&slot.pad) != 0);
++    } else {
++      slot.id = DeviceId::kInvalid;
++      slot.vibration_count = 0;
++      slot.vibration_sent = false;
++      slot.suppress_until_release = false;
++      if (guitar_motion_) {
++        guitar_motion_->ClearSlot(i);
++      }
++    }
++  }
++  return ok;
+ }
+ 
+ SwitchInputDriver::SwitchInputDriver(rex::ui::Window* window, size_t window_z_order)
+@@ -504,7 +635,9 @@ X_STATUS SwitchInputDriver::Setup() {
+     REXLOG_ERROR("SwitchInputDriver: hidInitialize failed: 0x{:08X}", rc);
+     return X_STATUS_UNSUCCESSFUL;
+   }
+-  padConfigureInput(kSlotCount, HidNpadStyleSet_NpadStandard);
++  // Allow FullKey (Pro), Handheld, and JoyDual pairs; exclude single
++  // horizontal Joy-Con (JoyLeft/JoyRight) per GH3-NS controller requirements.
++  padConfigureInput(kSlotCount, HidNpadStyleSet_NpadFullCtrl);
+ 
+   static constexpr std::array<HidNpadIdType, kSlotCount> kNpadIds = {
+       HidNpadIdType_No1, HidNpadIdType_No2, HidNpadIdType_No3, HidNpadIdType_No4};
+@@ -537,8 +670,20 @@ void SwitchInputDriver::Poll(size_t index) {
+       slot.key_buttons = 0;
+       slot.repeat_state = RepeatState::kIdle;
+       slot.vibration_count = 0;
++      slot.vibration_sent = false;
++      slot.suppress_until_release = false;
+     } else {
+       slot.id = DeviceId::kInvalid;
++      slot.state = {};
++      slot.state_changed = true;
++      slot.key_buttons = 0;
++      slot.repeat_state = RepeatState::kIdle;
++      slot.vibration_count = 0;
++      slot.vibration_sent = false;
++      slot.suppress_until_release = false;
++      if (guitar_motion_) {
++        guitar_motion_->ClearSlot(index);
++      }
+     }
+   }
+   if (!connected) {
+@@ -546,7 +691,23 @@ void SwitchInputDriver::Poll(size_t index) {
+   }
+ 
+   const uint64_t held = padGetButtons(&slot.pad);
+-  DispatchMenuShortcuts(slot, held);
++  if (slot.suppress_until_release) {
++    if (held == 0) {
++      slot.suppress_until_release = false;
++    } else {
++      const X_INPUT_GAMEPAD neutral{};
++      if (std::memcmp(&neutral, &slot.state.gamepad, sizeof(neutral)) != 0) {
++        slot.state.gamepad = neutral;
++        slot.state_changed = true;
++      }
++      return;
++    }
++  }
++  // Keep SDK debug/settings/swap shortcuts scoped to Player 1 so Player 2
++  // cannot accidentally trigger overlays during local multiplayer.
++  if (index == 0) {
++    DispatchMenuShortcuts(slot, held);
++  }
+   X_INPUT_GAMEPAD gamepad{};
+   uint16_t buttons = 0;
+   const auto& frontales =

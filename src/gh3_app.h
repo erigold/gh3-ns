@@ -23,6 +23,7 @@
 #include "frame_stats.h"
 #include "guest_waits.h"
 #include "switch_apm.h"
+#include "switch_controller_applet.h"
 #include "mark_screenshot.h"
 #include "parity_capture.h"
 #include "present_counter.h"
@@ -135,6 +136,8 @@ class Gh3App : public rex::ReXApp {
     SetGuestFrameStats([this] { return MuestreaFotograma(); });
     // Esperas ativas (swap/vblank) cedem o núcleo em vez de girar (src/guest_waits.h).
     gh3::guest_waits::Install(runtime());
+    // Native Nintendo Switch Change Grip/Order applet on multiplayer Select Controller entry.
+    gh3::controller_applet::Install(runtime());
     // GPU a 460,8 MHz no portátil (src/switch_apm.h); no-op fora do Switch.
     gh3::apm::Apply();
     std::string marks = REXCVAR_GET(mark_screenshot);
@@ -154,6 +157,7 @@ class Gh3App : public rex::ReXApp {
   // CreateAchievementNotificationDialog() override;
   void OnShutdown() override {
     rexglue_script_input::SetMarkObserver({});
+    gh3::controller_applet::Shutdown();
 #ifdef __SWITCH__
     gh3::audio_probe::Shutdown();
 #endif
