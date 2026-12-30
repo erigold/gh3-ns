@@ -211,7 +211,7 @@ endif()
 # Versão mostrada pelo Homebrew Menu: <marco>-<commit>, para cada build no console dizer de qual código veio.
 # Subir GH3_VERSION a cada marco. O commit vem de GH3_GIT_SHA (o Docker não enxerga o git da worktree: passar
 # `-e GH3_GIT_SHA=$(git rev-parse --short=7 HEAD)` no docker run) ou, fora dele, do próprio git.
-set(GH3_VERSION "0.7.0")
+set(GH3_VERSION "0.7.1")
 unset(GH3_NRO_VERSION CACHE)
 set(GH3_GIT_SHA "$ENV{GH3_GIT_SHA}")
 if(NOT GH3_GIT_SHA)
