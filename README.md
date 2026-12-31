@@ -15,9 +15,9 @@ This repository is a fork of [Guillerme Manhaes's original gh3-nx port](https://
 
 This repository hosts the port, Game Builder, and command-line song converter. The browser tools and their deployment live in the independent installer repository. [Installer source](https://github.com/erigold/gh3-ns-installer)
 
-## Current status (`0.7.1` — Maintenance)
+## Current status (`0.7.2` — Maintenance)
 
-- **Downloaded Songs rendering hotfix (`0.7.1`):** Fixes intermittent graphical corruption caused by reusing stale vertex data during 2D rendering. An intermittent main menu rendering anomaly remains under investigation. [Release notes](https://github.com/erigold/gh3-ns/releases/tag/v0.7.1)
+- **Resume HUD & dynamic vertex rendering hotfix (`0.7.2`):** Fixes intermittent HUD, ROCK meter, and highway corruption after resuming from long pauses ([issue #2](https://github.com/erigold/gh3-ns/issues/2)) by hashing small dynamic vertex and index ranges (`<= 8192 B`) directly from cached guest RAM instead of trust-skipping via `ChangeDetector`, while also superseding the `0.7.1` Downloaded Songs workaround. [Release notes](https://github.com/erigold/gh3-ns/releases/tag/v0.7.2)
 
 - **Two-Player Local Multiplayer & Native Controller Support (`Phase 10.0` / `10.1`):** Supports two-player local multiplayer using the game's original local modes with independent inputs across all three control modes (`Controller`, `Guitar Strumming`, `Guitar Tap`), independent Joy-Con motion sensors (Whammy and Star Power) per player, and automatic Nintendo Switch native **Change Grip/Order** (`hidShowControllerSupport`) when entering local multiplayer with fewer than two controllers assigned. Representative 2P Pro Face-Off handheld stock sessions ran at `29.990 FPS` warm / `29.912 FPS` cold (`0` gaps `>= 100 ms`, `0` audio underruns) on Switch OLED. See [docs/PHASE_10_0.md](docs/PHASE_10_0.md) and [docs/PHASE_10_1.md](docs/PHASE_10_1.md).
 - **Validated Stock 30 FPS Performance (Combined4 PASS):** Single-player baseline passes the mandatory 4-song Quickplay **Combined4** stock battery on physical Nintendo Switch OLED at **720p handheld** with verified **stock clocks** (**1020.0 MHz CPU / 460.8 MHz GPU / 1331.2 MHz MEM**): **`29.965 FPS`** aggregate across `799.437 s` (`23,984` swaps, `p95 = 33.479 ms`, `p99 = 33.590 ms`, `0` gaps `>= 100 ms`, `0` active-gameplay audio underruns, `4/4` 5-star songs, `38.6–42.7 °C` SoC). See [docs/PHASE_9.md](docs/PHASE_9.md).
@@ -28,7 +28,7 @@ This repository hosts the port, Game Builder, and command-line song converter. T
   - **Guitar Tap:** standard Controller fret/chord mapping (`ZL/L/R/ZR/A`, no manual strum) combined with independent Joy-Con motion **Whammy** (with 6-DOF fused orientation) and **Star Power**, independently configurable sensitivities (`0.50`–`2.00`), and automatic recalibration on Joy-Con reconnect. See [docs/PHASE_8_2.md](docs/PHASE_8_2.md) and [docs/PHASE_8_2_1.md](docs/PHASE_8_2_1.md).
 - **Five Languages & Cross-Language Saves:** English, French, German, Italian, and Spanish are selectable via `user_language` in `gh3.toml` (or through the optional GH3-NS Launcher) while sharing a unified cross-language save profile without losing progress.
 - **Custom Songs & Clone Hero Converter:** External custom songs run through the original Xbox 360 GH3 DLC subsystem with automatic multi-song catalog merging (`_gh3ns_catalog_cache`) and no NRO recompile required. Convert Clone Hero folders via [tools/gh3_convert.py](tools/gh3_convert.py) or the [web converter](https://erigold.github.io/gh3-ns-installer/converter/).
-- **Standalone & Optional Launcher:** GH3-NS runs completely independently from Homebrew Menu (Application Mode). The optional [GH3-NS Launcher](https://github.com/erigold/gh3-ns-launcher) (`1.0.1`) adds installation verification, GUI settings, wireless custom song transfer, achievements viewer, backup/restore, and update notifications.
+- **Standalone & Optional Launcher:** GH3-NS runs completely independently from Homebrew Menu (Application Mode). The optional [GH3-NS Launcher](https://github.com/erigold/gh3-ns-launcher) (`1.0.2`) adds installation verification, GUI settings, wireless custom song transfer, achievements viewer, backup/restore, and update notifications.
 - **macOS host support:** The native Vulkan renderer (MoltenVK) and emulated Xenos backend are available on Apple Silicon macOS for development and host testing (use windowed mode).
 
 ## Switch performance checkpoint (`0.6.0` stock clocks)
@@ -243,7 +243,7 @@ python3 tools/gh3_convert.py /path/to/song-folder --dry-run
 
 ### Known limitations
 
-- **Distribution.** The verified `0.7.1` NRO is available through GitHub Releases and the web installer. Installation still requires your own supported Xbox 360 Multi5 game files. [GH3-NS v0.7.1](https://github.com/erigold/gh3-ns/releases/tag/v0.7.1)
+- **Distribution.** The verified `0.7.2` NRO is available through GitHub Releases and the web installer. Installation still requires your own supported Xbox 360 Multi5 game files. [GH3-NS v0.7.2](https://github.com/erigold/gh3-ns/releases/tag/v0.7.2)
 - **Hardware coverage:** 30 FPS stock performance is validated on Nintendo Switch OLED (Mariko) in 720p handheld mode (`1020 / 460.8 / 1331.2 MHz`). Other Switch revisions (Erista/Lite) and non-720p resolutions are not extrapolated from these measurements.
 - **Audio & Custom Songs:** Catalog merging reads uncompressed `dl<N>_text.pak.xen` containers (matching standard Xbox 360 GH3 DLC, Onyx, and `tools/gh3_convert.py` output); compressed `.pak.xen` catalog metadata is not merged. Audio must be in GH3 Xbox 360 encrypted FSB3/XMA1 format paired with a matching `.dat.xen` index.
 - If two custom song packages define the exact same song checksum, the merger deduplicates deterministically by sorted folder name (the later folder wins).
@@ -274,7 +274,7 @@ The initial port used an agent harness driven by short `claude -p` sessions gate
 
 ## Release status
 
-`0.7.1` is a maintenance hotfix for the `0.7.0` release. The optional GH3-NS Launcher remains at `1.0.1`. The release validation for the underlying multiplayer and stock-clock features is documented in [Phase 9](docs/PHASE_9.md), [Phase 10.0](docs/PHASE_10_0.md), and [Phase 10.1](docs/PHASE_10_1.md).
+`0.7.2` is a maintenance hotfix for the `0.7.x` release line. The optional GH3-NS Launcher remains at `1.0.2`. The release validation for the underlying multiplayer and stock-clock features is documented in [Phase 9](docs/PHASE_9.md), [Phase 10.0](docs/PHASE_10_0.md), and [Phase 10.1](docs/PHASE_10_1.md).
 
 **Maintenance mode:** Active feature development of GH3-NS is concluded. Future updates are limited to concrete, reproducible defect fixes prioritizing stability, compatibility, and data integrity.
 
