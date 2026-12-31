@@ -79,6 +79,25 @@ class ChangeDetector {
     return hash;
   }
 
+  // Hashes the full range directly from cached guest RAM without trust- or
+  // sample-skipping, while keeping ChangeDetector state synchronized.
+  uint64_t CheckFull(const uint8_t* data, size_t size, uint64_t& bytes_hashed) {
+    uint64_t hash = XXH3_64bits(data, size);
+    bytes_hashed += size;
+    if (hash == hash_ && checked_) {
+      if (unchanged_ < TrustedChecks()) {
+        ++unchanged_;
+      }
+    } else {
+      if (checked_ && changes_ < 0xFFFF) ++changes_;
+      unchanged_ = 0;
+    }
+    hash_ = hash;
+    sample_ = hash;
+    checked_ = true;
+    return hash;
+  }
+
  private:
   static constexpr size_t kSamples = 8;
   static constexpr size_t kSampleBytes = 64;

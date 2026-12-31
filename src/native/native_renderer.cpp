@@ -913,6 +913,11 @@ struct Renderer::Impl {
   // changed on 4 checks in a row it gets a hash unique to the frame without
   // reading it (still copied once per frame, shared by its draws), and is
   // checked for real every 16 frames to notice it settling.
+  // Small dynamic ranges (HUD, ROCK meter, menu quads, UI batches, particles)
+  // live in guest ring buffers that can wrap >= kTrustedChecks times during a
+  // long static pause and then be overwritten on resume. Hash them directly
+  // from cached guest RAM instead of letting ChangeDetector trust-skip them.
+  static constexpr uint32_t kAlwaysHashBytes = 8192;
   uint64_t RangeHash(VertexHash& known, const uint8_t* data, uint32_t bytes, uint32_t address) {
     if (known.frame == frame) return known.hash;
     known.frame = frame;
@@ -920,7 +925,10 @@ struct Renderer::Impl {
       known.hash = (frame + 1) * 0xD1B54A32D192ED03ull ^ (uint64_t(address) << 20) ^ bytes;
       return known.hash;
     }
-    uint64_t content = known.detector.Check(data, bytes, frame, address >> 4, vertex_hash_bytes);
+    uint64_t content =
+        bytes <= kAlwaysHashBytes
+            ? known.detector.CheckFull(data, bytes, vertex_hash_bytes)
+            : known.detector.Check(data, bytes, frame, address >> 4, vertex_hash_bytes);
     known.changes = content != known.content ? std::min(known.changes + 1, 8u) : 0;
     known.content = content;
     known.hash = content;
@@ -5470,8 +5478,6 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
   // copies in the stream. Only slots written since they were last resolved,
   // or not yet resolved this frame, are looked at again.
   const Shader::ConstantRegisterMap& vs_constants = vs->constant_register_map();
-  const bool verify_menu_vertex_ranges = targets.color[0] && targets.color[0]->width == 1280 &&
-                                        st.needed_height <= 720 && !targets.depth;
   if (fetch_words_frame != frame || fetch_words_submission != submission_number) {
     // New frame: vertex data is checked for changes again. New submission:
     // copies in older submissions may be reused, but the bookkeeping is
@@ -5523,13 +5529,7 @@ void Renderer::Impl::Draw(const uint32_t* immediate_indices, uint32_t immediate_
       VertexRangeKey range_key = {address, bytes, known.hash};
       uint64_t found = FindRange(range_key);
       VkDeviceSize range_offset;
-      bool reuse = found != UINT64_MAX && stream_head - found < kStreamSize / 2;
-      // Menu quads can overwrite a small guest range while RangeHash still
-      // returns its cached hash. Keep queued draws on their original copy.
-      if (reuse && verify_menu_vertex_ranges && bytes <= 512) {
-        reuse = std::memcmp(source, stream_mapping + found % kStreamSize, bytes) == 0;
-      }
-      if (reuse) {
+      if (found != UINT64_MAX && stream_head - found < kStreamSize / 2) {
         range_offset = VkDeviceSize(found % kStreamSize);
         current().stream_oldest = std::min(current().stream_oldest, found);
       } else {
